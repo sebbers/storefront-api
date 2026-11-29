@@ -36,6 +36,11 @@ def create_app() -> FastAPI:
     )
     app.middleware("http")(csrf_middleware)
     app.middleware("http")(request_id_middleware)
+    if settings.metrics_enabled:
+        from app import prometheus
+
+        # Added last, so it is the outermost middleware and times everything inside it.
+        prometheus.install(app)
     install_error_handlers(app)
 
     @app.get("/healthz", tags=["ops"])
