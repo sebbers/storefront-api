@@ -12,10 +12,11 @@ from structlog.testing import CapturingLogger
 
 from app import ratelimit
 from app.api import events as events_api
-from app.api.experiments import NEW_EXPOSURE_WINDOW_SECONDS, NEW_EXPOSURES_PER_IP
+from app.api.experiments import EXPOSURE_BUDGET, NEW_EXPOSURE_WINDOW_SECONDS, NEW_EXPOSURES_PER_IP
 from app.domain.experiments import Variant, assign_variant
 from tests.factories import login, make_user
 from tests.factories.analytics import make_assignment, make_event, make_experiment, mount_admin_routers
+from tests.factories.auth import freeze
 
 AB = [{"key": "control", "weight": 50}, {"key": "treatment", "weight": 50}]
 VID = "visitor-ffffffffffffffff"
@@ -24,8 +25,10 @@ VID = "visitor-ffffffffffffffff"
 @pytest.fixture(autouse=True)
 def _limits() -> Iterator[None]:
     ratelimit.reset()
+    EXPOSURE_BUDGET.reset()
     yield
     ratelimit.reset()
+    EXPOSURE_BUDGET.reset()
 
 
 @pytest.fixture
@@ -154,9 +157,9 @@ def test_cookieless_loop_is_bounded_by_the_exposure_budget(
 def test_exposure_budget_is_per_ip_per_experiment_and_per_window(
     client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clock = SimpleNamespace(now=1_800_000_000.0)
-    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
     monkeypatch.setattr(ratelimit, "get_settings", lambda: SimpleNamespace(trust_proxy=True))
+    clock = freeze(client, datetime(2027, 1, 4, 12, 0, tzinfo=UTC))
     for key in ("pricing_page", "hero"):
         make_experiment(db, key=key, variants=AB, status="running", started_at=datetime.now(UTC))
     counter = iter(range(10_000))
@@ -170,8 +173,57 @@ def test_exposure_budget_is_per_ip_per_experiment_and_per_window(
     assert not fresh("pricing_page", "198.51.100.1")
     assert fresh("pricing_page", "198.51.100.2")  # another IP has its own budget
     assert fresh("hero", "198.51.100.1")  # another experiment has its own budget
-    clock.now += NEW_EXPOSURE_WINDOW_SECONDS  # next window
+    clock.advance(seconds=NEW_EXPOSURE_WINDOW_SECONDS)  # next window
     assert fresh("pricing_page", "198.51.100.1")
+
+
+def test_throttled_visitor_stays_unrecorded_after_the_window(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding: a NAT visitor refused by the budget who comes back after the window was
+    recorded then, with assigned_at after the visit where they saw the variant (and perhaps
+    bought). Only returners got counted: post-treatment selection. Now they stay out."""
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    clock = freeze(client, datetime(2027, 1, 4, 12, 0, tzinfo=UTC))
+    make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    for i in range(NEW_EXPOSURES_PER_IP):
+        client.cookies.set("sf_vid", f"office-visitor-{i:08d}")
+        assert client.get("/api/v1/experiments/pricing_page/assignment").json()["recorded"] is True
+    late = "office-visitor-latecomer"
+    client.cookies.set("sf_vid", late)
+    first = client.get("/api/v1/experiments/pricing_page/assignment").json()
+    assert first["recorded"] is False
+    clock.advance(seconds=NEW_EXPOSURE_WINDOW_SECONDS * 3)
+    again = client.get("/api/v1/experiments/pricing_page/assignment").json()
+    assert (again["recorded"], again["variant"]) == (False, first["variant"])
+    stored = db.execute(
+        text("SELECT count(*) FROM experiment_assignments WHERE visitor_id = :v"), {"v": late}
+    ).scalar_one()
+    assert stored == 0
+    client.cookies.set("sf_vid", "office-visitor-next-window")  # the refilled budget serves new visitors
+    assert client.get("/api/v1/experiments/pricing_page/assignment").json()["recorded"] is True
+
+
+def test_exposure_budget_survives_the_shared_ratelimit_store_cleanup(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding: in app.ratelimit's shared store, a 60 s limiter's cleanup (past 50k
+    keys) deletes every key with a smaller window index, which is every 600 s counter, so the
+    budget kept resetting on a busy site. The budget now has its own store."""
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    freeze(client, datetime(2027, 1, 4, 12, 0, tzinfo=UTC))
+    make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    for i in range(NEW_EXPOSURES_PER_IP):
+        client.cookies.set("sf_vid", f"busy-visitor-{i:08d}")
+        assert client.get("/api/v1/experiments/pricing_page/assignment").json()["recorded"] is True
+    window_60 = 1_800_000_000 // 60
+    with ratelimit._lock:  # a busy site: many other clients' 60 s counters
+        for i in range(50_001):
+            ratelimit._hits[("events", f"10.{i // 65536}.{i // 256 % 256}.{i % 256}", window_60)] = 1
+    client.cookies.set("sf_vid", "busy-visitor-after-cleanup")
+    # This request's own 60 s assignment limiter runs the cleanup first.
+    assert client.get("/api/v1/experiments/pricing_page/assignment").json()["recorded"] is False
+    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == NEW_EXPOSURES_PER_IP
 
 
 def test_non_running_experiments_spend_no_budget(
@@ -378,6 +430,44 @@ def test_admin_results(admin: TestClient, db: Session) -> None:
     assert cmp["diff"] == pytest.approx(0.2)
     assert set(cmp) == {"diff", "relative_lift", "z", "p_value", "ci_low", "ci_high", "significant"}
     assert "two-proportion z-test" in body["method"]
+    srm = body["sample_ratio"]  # 10 / 10 against 50 / 50: a clean split
+    assert srm == {
+        "expected_visitors": [10.0, 10.0],
+        "chi_square": 0.0,
+        "degrees_of_freedom": 1,
+        "p_value": 1.0,
+        "mismatch": False,
+    }
+    assert body["warnings"] == []
+
+
+def test_admin_results_flag_a_sample_ratio_mismatch(admin: TestClient, db: Session) -> None:
+    """Spoofed ids chosen to hash into control deflate its rate and make the treatment look
+    like a winner; the results flag the split as broken."""
+    now = datetime.now(UTC)
+    exp = make_experiment(db, key="srm", variants=AB, status="running", started_at=now - timedelta(days=1))
+    for i in range(80):
+        make_assignment(db, exp, f"c{i}", "control", at=now - timedelta(hours=5))
+    for i in range(20):
+        make_assignment(db, exp, f"t{i}", "treatment", at=now - timedelta(hours=5))
+    body = admin.get(f"/api/v1/admin/experiments/{exp}/results").json()
+    srm = body["sample_ratio"]
+    assert srm["expected_visitors"] == [50.0, 50.0]
+    assert srm["chi_square"] == pytest.approx(36.0)  # 2 * 30^2 / 50
+    assert srm["mismatch"] is True and srm["p_value"] < 0.001
+    assert len(body["warnings"]) == 1 and "sample ratio mismatch" in body["warnings"][0]
+
+
+def test_admin_results_sample_ratio_is_null_with_too_few_visitors(admin: TestClient, db: Session) -> None:
+    now = datetime.now(UTC)
+    exp = make_experiment(db, key="tiny", variants=AB, status="running", started_at=now - timedelta(days=1))
+    make_assignment(db, exp, "c0", "control", at=now - timedelta(hours=5))
+    body = admin.get(f"/api/v1/admin/experiments/{exp}/results").json()
+    assert body["sample_ratio"] is None and body["warnings"] == []
+
+
+def test_admin_results_not_found(admin: TestClient) -> None:
+    assert admin.get("/api/v1/admin/experiments/999999/results").status_code == 404
 
 
 def test_admin_openapi(admin: TestClient) -> None:
@@ -406,5 +496,14 @@ def test_openapi_seed_response_and_deprecated_preset(admin: TestClient) -> None:
     assert ref.endswith("/ExperimentSeed")
     assert set(spec["components"]["schemas"]["ExperimentSeed"]["required"]) == {"experiment", "created", "started"}
     assert spec["paths"]["/api/v1/admin/experiments/presets/pricing-page"]["post"]["deprecated"] is True
+    results = spec["components"]["schemas"]["ExperimentResults"]
+    assert {"sample_ratio", "warnings"} <= set(results["required"])
+    assert set(spec["components"]["schemas"]["SampleRatio"]["required"]) == {
+        "expected_visitors",
+        "chi_square",
+        "degrees_of_freedom",
+        "p_value",
+        "mismatch",
+    }
     assignment = spec["components"]["schemas"]["Assignment"]
     assert "visitor_minted" in assignment["required"]

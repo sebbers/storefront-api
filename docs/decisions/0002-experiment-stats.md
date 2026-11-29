@@ -56,24 +56,66 @@ visitor. Two per-IP limits apply to the assignment endpoint (`app/api/experiment
 - 300 calls a minute (429 after), as before;
 - per experiment, 30 **new** exposures per IP per 10 minutes. Past that the call still returns
   the visitor's own hash variant, with `recorded: false`, and nothing is written. Visitors
-  already recorded, and experiments that are not running, spend nothing. Refusing a new
-  exposure does not depend on the variant, so it removes visitors from every arm alike.
+  already recorded, and experiments that are not running, spend nothing.
+- **A throttled visitor stays unrecorded** for that experiment, also on later requests after
+  the window has passed. Recording them on a later return would bring back the bias the
+  first-request rule removed: only throttled visitors who come back would be counted, coming
+  back happens after seeing the variant, and their `assigned_at` would be the return visit,
+  so a purchase made on the first visit would fall before it and a real buyer would count as
+  a non-converter. With the marker, whether a visitor is counted depends only on their IP and
+  arrival time, both fixed before the variant is shown, so for ordinary traffic the refusal
+  removes visitors from every arm alike.
 
-Residual risk, accepted for now:
+The budget keeps its own counters rather than using `app/ratelimit.py`'s store. That store
+prunes, once it holds 50,000 keys, every key whose window index is below the current one of
+whichever limiter is running, and indexes of different window sizes aren't comparable: a
+60-second limiter's index is ten times a 600-second one's, so on a busy site every 10-minute
+counter would be wiped and the budget would keep resetting. The budget's counters are keyed
+by (experiment, IP), each with its own window, and pruning drops only windows that ended.
 
+### Residual risk, and how to detect it: sample ratio mismatch
+
+- **Targeted deflation of one arm.** The hash is public (`SHA-256(key:visitor_id)`) and so is
+  the experiment key, so a client can pick ids that all land in, say, `control`, and send 30
+  of them per IP every 10 minutes. Each is a non-converting exposure in that arm only. The
+  control's rate falls, and **the other arm then looks like a winner**: the z-test compares
+  the two rates, and it can't tell a deflated control from a better treatment. Buying real
+  orders is not needed to manufacture a "significant" result; adding fake visitors to the
+  arm you want to lose is enough.
 - **Many IPs.** The limits are per IP, so a botnet, rotating proxies or a large IPv6 range can
-  still add up to 30 visitors per address per 10 minutes. Those visitors don't convert (an
-  `order_paid` needs a real paid order), so the effect is dilution, not a fake winner:
-  significance gets harder to reach, and conversion rates read low. Watch for a sudden jump in
-  visitors without a matching jump in `page_view` events.
+  add up to 30 visitors per address per 10 minutes. Spread over arms by the hash (ids chosen
+  without looking), they dilute both rates and shrink the difference toward zero. Combined
+  with the targeting above, they move one arm.
 - **Shared IPs.** A large office or carrier NAT can exceed 30 genuinely new visitors in 10
-  minutes; the extra ones see their variant but aren't counted (equally in every arm).
-- **One process.** The counters live in the API process (`app/ratelimit.py`): with N
-  instances the effective budget is N times larger, and a restart resets it.
-- **Targeted inflation of one arm** would need choosing ids that hash into that arm. That is
-  possible (the hash is public), but such visitors still never convert, so it lowers that
-  arm's rate rather than raising it; buying real orders is the only way to push a variant
-  up, and that is not cheap.
+  minutes; the extra ones see their variant but are never counted for that experiment.
+- **One process.** The counters and the throttled-visitor marker live in the API process: with N
+  instances the effective budget is N times larger, a restart resets both, and a throttled
+  visitor whose next request reaches another instance (or comes after a restart, or after
+  200,000 newer throttled visitors pushed theirs out of memory) is recorded late, with the bias
+  described above. A spoofer can cause that eviction deliberately; it costs them 200,000
+  throttled requests.
+
+**Detection: the sample ratio check.** `GET /admin/experiments/{id}/results` tests the visitor
+counts per variant against the weights (Pearson chi-square, `k - 1` degrees of freedom, exact
+closed-form tail in `app/domain/experiments.py`). Below p = 0.001 it sets
+`sample_ratio.mismatch: true` and adds an experiment-level warning. Assignment is a hash of
+ids nobody chooses, so honest traffic splits by the weights up to sampling noise; a mismatch
+means exposures were added to or lost from some arm (spoofing, a broken assignment path, a
+frontend that asks for the assignment only on some layouts), and no comparison is
+trustworthy until the cause is found. The threshold is stricter than 0.05 because the check
+runs on every page load; a false alarm on healthy experiments would teach people to ignore it.
+
+Why this catches the deflation attack before it can fake a winner: with `n` visitors per arm
+and conversion rate `p`, adding `N` fake visitors to one arm moves the rate difference by
+about `p N / n`; to reach z = 1.96 needs roughly `N ~ 1.96 sqrt(2 n / p)` (1,290 fake visitors
+at n = 10,000 and p = 5%, computed exactly). That same `N` gives a
+chi-square of about `N^2 / 2n = 3.84 / p`, i.e. 77 at a 5% conversion rate (p-value ~ 1e-18),
+far beyond the 10.83 that p = 0.001 needs. The check would fail to catch it only at conversion
+rates above about 35%. A test (`test_targeted_deflation_is_flagged_by_sample_ratio_check`) runs these
+numbers. More generally, any spoofing that moves one arm's rate relative to another does it
+by adding visitors to that arm out of proportion to the weights, which is exactly what the
+check measures; spoofing in proportion to the weights only dilutes. **Read the sample ratio
+before reading `significant`.**
 
 A stronger fix, if this ever matters: count only visitors that also have a `page_view` event
 before the assignment (pre-treatment evidence of a real browser), or sign the visitor id
@@ -116,7 +158,8 @@ Checked against a textbook case (200/1000 vs 250/1000: z = 2.677, p = 0.0074, CI
 
 ## Results endpoint after the exposure change
 
-Re-checked: `GET /admin/experiments/{id}/results` needed no change. It counts rows in
+Re-checked: the counting in `GET /admin/experiments/{id}/results` needed no change (the
+sample ratio check above was added for spoofing, not because of the exposure rule). It counts rows in
 `experiment_assignments`, and what changed is which visitors get a row (all of them, from
 their first request, up to the per-IP budget), not how a row is matched to conversions.
 `assigned_at` is now the moment of the first request, which is the moment the variant was
