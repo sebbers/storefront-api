@@ -88,7 +88,10 @@ class ExperimentPreset(BaseModel):
 class Assignment(BaseModel):
     experiment_key: str
     variant: str
-    recorded: bool = Field(description="False when the experiment isn't running: control is shown, nothing stored")
+    recorded: bool = Field(
+        description="Whether this call counts as an exposure. False when the experiment isn't running (control is"
+        " shown) and on a first request without the sf_vid cookie (the cookie is set; the next call records)"
+    )
     visitor_id: str
 
 

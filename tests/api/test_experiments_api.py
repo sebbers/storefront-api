@@ -1,18 +1,28 @@
 """Public assignment endpoint and the admin experiments API."""
 
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app import ratelimit
 from app.domain.experiments import Variant, assign_variant
 from tests.factories import login, make_user
 from tests.factories.analytics import make_assignment, make_event, make_experiment, mount_admin_routers
 
 AB = [{"key": "control", "weight": 50}, {"key": "treatment", "weight": 50}]
 VID = "visitor-ffffffffffffffff"
+
+
+@pytest.fixture(autouse=True)
+def _limits() -> Iterator[None]:
+    ratelimit.reset()
+    yield
+    ratelimit.reset()
 
 
 @pytest.fixture
@@ -36,18 +46,46 @@ def test_assignment_running_records_and_is_stable(client: TestClient, db: Sessio
     assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 1
 
 
-def test_assignment_sets_cookie_for_new_visitor(client: TestClient, db: Session) -> None:
+def test_assignment_without_cookie_sets_it_and_records_on_next_call(client: TestClient, db: Session) -> None:
+    """A cookieless request (a crawler, a prefetcher, a script) gets a variant and a new sf_vid
+    but no exposure row; the next request, carrying the cookie, records that same variant."""
     make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
     res = client.get("/api/v1/experiments/pricing_page/assignment")
     vid = res.json()["visitor_id"]
     assert res.headers["set-cookie"].startswith(f"sf_vid={vid};")
-    stored = db.execute(text("SELECT visitor_id FROM experiment_assignments")).scalar_one()
-    assert stored == vid
+    assert res.json()["recorded"] is False
+    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 0
+
+    again = client.get("/api/v1/experiments/pricing_page/assignment")  # TestClient kept the cookie
+    assert "set-cookie" not in again.headers
+    assert (again.json()["variant"], again.json()["recorded"]) == (res.json()["variant"], True)
+    stored = db.execute(text("SELECT visitor_id, variant FROM experiment_assignments")).one()
+    assert tuple(stored) == (vid, res.json()["variant"])
+
+
+def test_assignment_cookieless_loop_writes_nothing(client: TestClient, db: Session) -> None:
+    make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    for _ in range(20):
+        client.cookies.clear()
+        assert client.get("/api/v1/experiments/pricing_page/assignment").status_code == 200
+    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 0
+
+
+def test_assignment_is_rate_limited(client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    client.cookies.set("sf_vid", VID)
+    for _ in range(300):
+        assert client.get("/api/v1/experiments/pricing_page/assignment").status_code == 200
+    res = client.get("/api/v1/experiments/pricing_page/assignment")
+    assert res.status_code == 429
+    assert res.json()["error"]["code"] == "rate_limited"
 
 
 def test_assignment_records_logged_in_user(client: TestClient, db: Session) -> None:
     uid = make_user(db)
     login(client, db, uid)
+    client.cookies.set("sf_vid", VID)
     make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
     client.get("/api/v1/experiments/pricing_page/assignment")
     assert db.execute(text("SELECT user_id FROM experiment_assignments")).scalar_one() == uid

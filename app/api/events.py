@@ -1,6 +1,7 @@
 """Public tracking events. Also home of the anonymous visitor cookie (sf_vid), which the
 events and experiments endpoints set when it's missing."""
 
+from dataclasses import dataclass, field
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -17,13 +18,19 @@ from app.services import analytics as service
 router = APIRouter(tags=["analytics"])
 
 
-def visitor_id(request: Request, response: Response) -> str:
+@dataclass(frozen=True)
+class Visitor:
+    id: str
+    is_new: bool = field(default=False)  # no valid sf_vid came with the request; one is being set
+
+
+def current_visitor(request: Request, response: Response) -> Visitor:
     """The visitor's anonymous id from the sf_vid cookie, or a new one set on the response.
     Readable by JS on purpose (the frontend may send it along); SameSite=Lax; one year."""
     current = request.cookies.get(service.VISITOR_COOKIE)
     if service.is_valid_visitor_id(current):
         assert current is not None
-        return current
+        return Visitor(current)
     new = service.new_visitor_id()
     response.set_cookie(
         service.VISITOR_COOKIE,
@@ -34,7 +41,14 @@ def visitor_id(request: Request, response: Response) -> str:
         secure=get_settings().session_cookie_secure,
         path="/",
     )
-    return new
+    return Visitor(new, is_new=True)
+
+
+CurrentVisitor = Annotated[Visitor, Depends(current_visitor)]
+
+
+def visitor_id(visitor: CurrentVisitor) -> str:
+    return visitor.id
 
 
 VisitorId = Annotated[str, Depends(visitor_id)]

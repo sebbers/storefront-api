@@ -201,8 +201,11 @@ class AssignmentResult:
     recorded: bool
 
 
-def assign(session: Session, *, key: str, visitor_id: str, user_id: int | None, now: datetime) -> AssignmentResult:
-    """The visitor's variant. Running: hash-assign and record the exposure once. Draft or
+def assign(
+    session: Session, *, key: str, visitor_id: str, user_id: int | None, now: datetime, record: bool = True
+) -> AssignmentResult:
+    """The visitor's variant. Running: hash-assign and record the exposure once (only when
+    `record`; the API passes False for a visitor whose cookie it is only now setting). Draft or
     stopped: everyone sees the control and nothing is stored, so a page can ask for an
     assignment unconditionally before and after the experiment's run."""
     experiment = repo.get_experiment_by_key(session, key)
@@ -212,6 +215,8 @@ def assign(session: Session, *, key: str, visitor_id: str, user_id: int | None, 
     if experiment.status != "running":
         return AssignmentResult(experiment.key, variants[0].key, recorded=False)
     variant = domain.assign_variant(experiment.key, visitor_id, variants)
+    if not record:
+        return AssignmentResult(experiment.key, variant, recorded=False)
     stored = repo.assign_once(
         session, experiment_id=experiment.id, visitor_id=visitor_id, user_id=user_id, variant=variant, at=now
     )

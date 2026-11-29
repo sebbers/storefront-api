@@ -10,7 +10,11 @@ control (the first variant) by a two-sided two-proportion z-test on conversion r
 - **Visitor:** one row in `experiment_assignments`, written the first time a visitor asks for
   their variant while the experiment runs. Assignment is `SHA-256(key:visitor_id) mod
   sum(weights)` walked over the cumulative weights, so it is stable without the row; the row
-  records exposure.
+  records exposure. A request that arrives without the `sf_vid` cookie gets its variant and a
+  new cookie but records nothing; the next request with the cookie records it. Clients that
+  never keep cookies (crawlers, prefetchers, scripts) therefore never become visitors, at the
+  cost of also missing a real visitor who sees the page once and never returns, which happens
+  equally in every arm. The endpoint is rate limited per IP (300/min).
 - **Conversion:** the visitor has an `order_paid` event at or after `assigned_at` and before
   `stopped_at`, matched by visitor id or by the user the visitor was linked to on login.
   Each order is credited to a single exposure (see Identity below), and a visitor converts
