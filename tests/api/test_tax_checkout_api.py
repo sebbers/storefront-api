@@ -73,7 +73,15 @@ def test_checkout_with_the_rate_service(shop: TestClient, db: Session, monkeypat
     monkeypatch.setattr(tax_lookup, "default_service", lambda: svc)
     add_to_cart(shop, make_product(db, amount_cents=2500)[1])
 
-    shop.post("/api/v1/checkout/quote", json={"billing_address": ADDRESS})
     order = order_row(db, checkout(shop)["order_number"])
     assert order.tax_cents == 200 and order.tax_detail["source"] == "service"
-    assert len(svc.calls) == 1  # the quote's answer was cached and reused by the checkout
+    assert len(svc.calls) == 1
+    # Checkout commits, so the service answer is now cached for the next quote of this address.
+    cached = db.execute(
+        text("SELECT jurisdiction, rate_bps, source FROM tax_lookups WHERE address_hash = :h"),
+        {"h": hash_for(Address(**ADDRESS))},
+    ).one()
+    assert tuple(cached) == ("Springfield via service", 800, "service")
+    add_to_cart(shop, make_product(db, amount_cents=1000)[1])  # the first cart was converted
+    quote = shop.post("/api/v1/checkout/quote", json={"billing_address": ADDRESS}).json()
+    assert quote["tax_jurisdiction"] == "Springfield via service" and len(svc.calls) == 1
