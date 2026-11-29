@@ -467,3 +467,35 @@ def test_invoice_run_job(db: Session, user: int, api_meter: int) -> None:
     assert run_jobs(db, kinds={"invoice_run"}, clock=clock) == 1
     assert invoices_of(db, user)[0].status == "paid"
     assert get_provider().count("charge") == before + 1  # type: ignore[attr-defined]
+
+
+def test_order_paid_subscriber_ignores_other_orders(db: Session, user: int) -> None:
+    order_id = db.execute(
+        text(
+            "INSERT INTO orders (user_id, kind, subtotal_cents, total_cents) VALUES (:u, 'checkout', 0, 0) RETURNING id"
+        ),
+        {"u": user},
+    ).scalar_one()
+    assert invoicing.on_order_paid(db, order_id) is False
+
+
+def test_invoice_run_job_raises_on_provider_errors_so_the_queue_retries(
+    db: Session, user: int, api_meter: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.clock import FrozenClock
+    from app.handlers import usage as handlers
+    from app.jobs.registry import get_handler, periodic_jobs
+
+    assert get_handler("invoice_run") is handlers.invoice_run
+    assert any(p.kind == "invoice_scheduler" and p.every_seconds == 3600 for p in periodic_jobs())
+
+    fake = make_fake()
+    fake.fail_next = ProviderError("api_connection_error", "Network down")
+    monkeypatch.setattr(handlers, "get_provider", lambda: fake)
+    add_card(db, user)
+    add_event(db, user, api_meter, 5000, oct_day(10))
+    with pytest.raises(RuntimeError, match="provider errors"):
+        handlers.invoice_run(db, {"period": "2026-10"}, FrozenClock(AFTER_OCT))
+    assert invoices_of(db, user)[0].status == "open"  # built and committed; the retry charges it
+    handlers.invoice_run(db, {"period": "2026-10"}, FrozenClock(AFTER_OCT))
+    assert invoices_of(db, user)[0].status == "paid"

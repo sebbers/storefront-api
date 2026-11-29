@@ -189,3 +189,34 @@ def test_openapi_operation_ids(client: TestClient) -> None:
         ("GET", "/api/v1/admin/invoices"): "adminListInvoices",
         ("GET", "/api/v1/admin/invoices/{invoice_id}"): "adminGetInvoice",
     }
+
+
+def test_invoice_paid_by_the_providers_webhook(
+    client: TestClient, db: Session, admin: int, fake: FakeProvider, last_month: Period
+) -> None:
+    """The off-session charge needs 3-D Secure: the invoice stays open. The customer confirms,
+    the provider sends payment_intent.succeeded, the webhook job pays the order, and the
+    order.paid subscriber marks the invoice paid."""
+    from tests.factories.commerce import run_jobs, send_webhook
+
+    meter = make_meter(db, key="api.calls", tiers=STANDARD_TIERS)
+    user = make_user(db)
+    add_card(db, user, "pm_card_authentication_required")
+    add_event(db, user, meter, 6000, last_month.start + timedelta(days=1))
+    assert client.post(f"{API}/run", json={"period": str(last_month)}).json()["payment_failed"] == 1
+    invoice = db.execute(text("SELECT * FROM invoices WHERE user_id = :u"), {"u": user}).one()
+    assert invoice.status == "open"
+    payment = db.execute(text("SELECT * FROM payments WHERE order_id = :o"), {"o": invoice.order_id}).one()
+    assert payment.status == "requires_action"
+
+    obj = {
+        "id": payment.provider_payment_id,
+        "object": "payment_intent",
+        "amount": int(payment.amount_cents),
+        "currency": "usd",
+        "metadata": {"order_id": str(invoice.order_id)},
+    }
+    assert send_webhook(client, fake, "payment_intent.succeeded", obj).status_code == 200
+    run_jobs(db, kinds={"process_webhook"})
+    assert db.execute(text("SELECT status FROM invoices WHERE id = :i"), {"i": invoice.id}).scalar() == "paid"
+    assert db.execute(text("SELECT status FROM orders WHERE id = :o"), {"o": invoice.order_id}).scalar() == "paid"
