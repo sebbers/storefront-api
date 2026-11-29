@@ -38,3 +38,79 @@ paths = ["app/services/experiments.py", "app/services/analytics.py", "app/servic
 
 [shared]
 paths = ["uv.lock", "pyproject.toml"]
+
+# ---------------- stage 2 ----------------
+
+[agents.commerce2]
+paths = ["app/domain/pricing.py", "app/domain/order_state.py", "app/domain/payment_state.py",
+         "app/repositories/carts.py", "app/repositories/orders.py", "app/repositories/payments.py",
+         "app/repositories/license_keys.py", "app/repositories/refunds.py", "app/services/cart.py",
+         "app/services/checkout.py", "app/services/fulfilment.py", "app/services/webhooks.py",
+         "app/services/idempotency.py", "app/services/refunds.py", "app/payments/stripe_provider.py",
+         "app/payments/fake.py", "app/api/cart.py", "app/api/checkout.py", "app/api/account/orders.py",
+         "app/api/webhooks.py", "app/api/admin/refunds.py", "app/handlers/payments.py", "app/handlers/cart_merge.py",
+         "app/schemas/cart.py", "app/schemas/orders.py", "app/schemas/refunds.py",
+         "app/emails/templates/receipt.py", "app/emails/templates/license_key_shortage.py",
+         "app/emails/templates/refund.py",
+         "tests/**/test_cart*.py", "tests/**/test_checkout*.py", "tests/**/test_webhook*.py",
+         "tests/**/test_fulfilment*.py", "tests/**/test_orders*.py", "tests/**/test_pricing*.py",
+         "tests/**/test_order_state*.py", "tests/**/test_payment_state*.py", "tests/**/test_refund*.py",
+         "tests/**/test_stripe*.py", "tests/**/test_fake_provider*.py", "tests/**/test_idempotency*.py",
+         "tests/**/test_c1_*.py", "tests/**/test_c2_*.py", "tests/**/test_c3_*.py", "tests/**/test_c4_*.py",
+         "tests/**/test_c7_*.py", "tests/**/test_c8_*.py", "tests/**/test_c9_*.py", "tests/factories/commerce.py"]
+
+[agents.ops]
+paths = ["app/api/admin/orders.py", "app/api/admin/customers.py", "app/api/admin/webhooks.py",
+         "app/api/admin/jobs.py", "app/api/admin/audit.py", "app/services/admin_ops.py",
+         "app/repositories/admin_ops.py", "app/schemas/admin_ops.py", "docs/decisions/0003-*.md",
+         "tests/**/test_admin_orders*.py", "tests/**/test_admin_customers*.py", "tests/**/test_admin_webhooks*.py",
+         "tests/**/test_admin_jobs*.py", "tests/**/test_admin_audit*.py", "tests/**/test_admin_ops*.py",
+         "tests/factories/ops.py"]
+
+[agents.subscriptions]
+paths = ["app/domain/billing_periods.py", "app/domain/subscription_state.py", "app/repositories/subscriptions.py",
+         "app/repositories/payment_methods.py", "app/services/subscriptions.py", "app/services/renewals.py",
+         "app/services/payment_methods.py", "app/handlers/subscriptions.py", "app/api/account/subscriptions.py",
+         "app/api/account/payment_methods.py", "app/api/admin/subscriptions.py", "app/schemas/subscriptions.py",
+         "app/emails/templates/renewal_receipt.py", "app/emails/templates/dunning.py",
+         "app/emails/templates/subscription_canceled.py", "app/emails/templates/trial_ending.py",
+         "tests/**/test_subscription*.py", "tests/**/test_billing_period*.py", "tests/**/test_renewal*.py",
+         "tests/**/test_dunning*.py", "tests/**/test_payment_method*.py", "tests/**/test_c6_*.py",
+         "tests/factories/subscriptions.py"]
+
+[agents.promotions]
+paths = ["app/domain/discounts.py", "app/services/discounts.py", "app/repositories/discounts.py",
+         "app/services/redemptions.py", "app/repositories/redeem_codes.py", "app/api/admin/discounts.py",
+         "app/api/admin/redeem_codes.py", "app/api/account/redeem.py", "app/schemas/promotions.py",
+         "tests/**/test_discount*.py", "tests/**/test_redeem*.py", "tests/**/test_c5_*.py",
+         "tests/factories/promotions.py"]
+
+[agents.tax]
+paths = ["app/domain/tax.py", "app/services/tax.py", "app/services/tax_lookup.py", "app/repositories/tax.py",
+         "app/api/admin/tax.py", "app/schemas/tax.py", "scripts/seed_tax.py", "docs/decisions/0004-*.md",
+         "tests/**/test_tax*.py", "tests/**/test_c10_*.py", "tests/factories/tax.py"]
+
+[agents.usage]
+paths = ["app/domain/tiers.py", "app/services/usage.py", "app/services/invoicing.py", "app/repositories/usage.py",
+         "app/api/usage.py", "app/api/account/usage.py", "app/api/admin/meters.py", "app/api/admin/invoices.py",
+         "app/handlers/usage.py", "app/schemas/usage.py", "app/emails/templates/invoice.py",
+         "app/emails/templates/invoice_payment_failed.py", "docs/decisions/0005-*.md",
+         "tests/**/test_usage*.py", "tests/**/test_invoic*.py", "tests/**/test_tiers*.py", "tests/factories/usage.py"]
+
+[agents.ledger]
+paths = ["app/services/ledger.py", "app/services/reconciliation.py", "app/repositories/ledger.py",
+         "app/handlers/ledger.py", "app/api/admin/ledger.py", "app/schemas/ledger.py", "docs/decisions/0006-*.md",
+         "tests/**/test_ledger*.py", "tests/**/test_reconcil*.py", "tests/factories/ledger.py"]
+
+[agents.platform]
+paths = ["app/main.py", "app/observability.py", "app/prometheus.py", "app/graphql/**", "scripts/load_test_data.py",
+         "loadtest/**", "docs/decisions/0007-*.md", "tests/**/test_graphql*.py", "tests/**/test_observability*.py",
+         "tests/**/test_prometheus*.py", "tests/factories/platform.py"]
+
+[agents.analytics2]
+paths = ["app/services/experiments.py", "app/services/analytics.py", "app/services/metrics.py",
+         "app/domain/experiments.py", "app/repositories/analytics.py", "app/api/events.py",
+         "app/api/experiments.py", "app/api/admin/experiments.py", "app/api/admin/metrics.py",
+         "app/handlers/analytics.py", "app/schemas/analytics.py", "docs/decisions/0002-*.md",
+         "tests/**/test_experiment*.py", "tests/**/test_analytics*.py", "tests/**/test_metrics*.py",
+         "tests/factories/analytics.py"]
