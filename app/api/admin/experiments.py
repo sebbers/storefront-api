@@ -16,6 +16,7 @@ from app.schemas.analytics import (
     ExperimentCreate,
     ExperimentPreset,
     ExperimentResults,
+    ExperimentSeed,
     ExperimentStatus,
     ExperimentUpdate,
     VariantOut,
@@ -80,10 +81,29 @@ def create_experiment(body: ExperimentCreate, db: DB, admin: Admin) -> Experimen
     return to_schema(created)
 
 
-@router.post("/presets/pricing-page", operation_id="adminEnsurePricingPageExperiment", response_model=ExperimentPreset)
+@router.post(
+    "/seed-pricing-page",
+    operation_id="adminSeedPricingPageExperiment",
+    response_model=ExperimentSeed,
+)
+def seed_pricing_page(db: DB, admin: Admin, clock: ClockDep) -> ExperimentSeed:
+    """Make sure the "pricing_page" experiment (control / annual_first, 50/50) exists and is
+    running, so the deployed demo has it. Safe to call repeatedly: creates it if missing,
+    starts it if it's a draft, and leaves a running or stopped one (and its variants) alone.
+    Every change is audited."""
+    experiment, created, started = service.seed_pricing_page(db, actor_id=actor_id(admin), now=clock.now())
+    return ExperimentSeed(experiment=to_schema(experiment), created=created, started=started)
+
+
+@router.post(
+    "/presets/pricing-page",
+    operation_id="adminEnsurePricingPageExperiment",
+    response_model=ExperimentPreset,
+    deprecated=True,
+)
 def ensure_pricing_page(db: DB, admin: Admin) -> ExperimentPreset:
-    """Create the "pricing_page" experiment (control / annual_first, 50/50) as a draft if it
-    doesn't exist yet. Safe to call repeatedly."""
+    """Deprecated: use adminSeedPricingPageExperiment, which also starts it. Creates the
+    "pricing_page" experiment as a draft if it doesn't exist yet. Safe to call repeatedly."""
     experiment, created = service.ensure_pricing_page(db, actor_id=actor_id(admin))
     return ExperimentPreset(experiment=to_schema(experiment), created=created)
 

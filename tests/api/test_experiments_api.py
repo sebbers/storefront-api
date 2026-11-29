@@ -314,6 +314,48 @@ def test_admin_pricing_page_preset(admin: TestClient) -> None:
     assert second["created"] is False and second["experiment"]["id"] == body["experiment"]["id"]
 
 
+def test_admin_seed_pricing_page(admin: TestClient, db: Session) -> None:
+    first = admin.post("/api/v1/admin/experiments/seed-pricing-page")
+    assert first.status_code == 200
+    body = first.json()
+    assert (body["created"], body["started"]) == (True, True)
+    x = body["experiment"]
+    assert (x["key"], x["status"], x["control"]) == ("pricing_page", "running", "control")
+    assert [(v["key"], v["weight"]) for v in x["variants"]] == [("control", 50), ("annual_first", 50)]
+
+    second = admin.post("/api/v1/admin/experiments/seed-pricing-page").json()
+    assert (second["created"], second["started"], second["experiment"]) == (False, False, x)
+    actions = db.execute(
+        text("SELECT action FROM audit_log WHERE entity_type = 'experiment' AND entity_id = :id ORDER BY id"),
+        {"id": x["id"]},
+    ).scalars()
+    assert list(actions) == ["experiment.create", "experiment.start"]
+
+    # The demo page can use it straight away.
+    admin.cookies.set("sf_vid", VID)
+    assigned = admin.get("/api/v1/experiments/pricing_page/assignment").json()
+    assert assigned["recorded"] is True and assigned["variant"] in {"control", "annual_first"}
+
+
+def test_admin_seed_pricing_page_starts_the_old_draft_preset(admin: TestClient) -> None:
+    draft = admin.post("/api/v1/admin/experiments/presets/pricing-page").json()["experiment"]
+    assert draft["status"] == "draft"
+    seeded = admin.post("/api/v1/admin/experiments/seed-pricing-page").json()
+    assert (seeded["created"], seeded["started"], seeded["experiment"]["id"]) == (False, True, draft["id"])
+
+
+def test_admin_seed_pricing_page_requires_admin(client: TestClient, db: Session) -> None:
+    assert client.post("/api/v1/admin/experiments/seed-pricing-page").status_code == 401
+    login(client, db, make_user(db))
+    assert client.post("/api/v1/admin/experiments/seed-pricing-page").status_code == 403
+    assert db.execute(text("SELECT count(*) FROM experiments")).scalar_one() == 0
+
+
+def test_admin_seed_pricing_page_needs_csrf_header(admin: TestClient) -> None:
+    res = admin.post("/api/v1/admin/experiments/seed-pricing-page", headers={"X-Requested-With": ""})
+    assert res.status_code == 403
+
+
 def test_admin_results(admin: TestClient, db: Session) -> None:
     now = datetime.now(UTC)
     exp = make_experiment(db, key="res", variants=AB, status="running", started_at=now - timedelta(days=1))
@@ -350,7 +392,19 @@ def test_admin_openapi(admin: TestClient) -> None:
         ("post", "/api/v1/admin/experiments/{experiment_id}/stop"): "adminStopExperiment",
         ("get", "/api/v1/admin/experiments/{experiment_id}/results"): "adminGetExperimentResults",
         ("post", "/api/v1/admin/experiments/presets/pricing-page"): "adminEnsurePricingPageExperiment",
+        ("post", "/api/v1/admin/experiments/seed-pricing-page"): "adminSeedPricingPageExperiment",
     }
     for (method, path), op in ops.items():
         assert paths[path][method]["operationId"] == op
         assert paths[path][method]["tags"] == ["admin", "experiments"]
+
+
+def test_openapi_seed_response_and_deprecated_preset(admin: TestClient) -> None:
+    spec = admin.get("/api/v1/openapi.json").json()
+    seed = spec["paths"]["/api/v1/admin/experiments/seed-pricing-page"]["post"]
+    ref = seed["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    assert ref.endswith("/ExperimentSeed")
+    assert set(spec["components"]["schemas"]["ExperimentSeed"]["required"]) == {"experiment", "created", "started"}
+    assert spec["paths"]["/api/v1/admin/experiments/presets/pricing-page"]["post"]["deprecated"] is True
+    assignment = spec["components"]["schemas"]["Assignment"]
+    assert "visitor_minted" in assignment["required"]

@@ -99,6 +99,42 @@ def test_pricing_page_preset_is_idempotent(db: Session) -> None:
     assert not created_again and y.id == x.id
 
 
+def test_seed_pricing_page_creates_and_starts_once(db: Session) -> None:
+    x, created, started = service.seed_pricing_page(db, actor_id=None, now=NOW)
+    assert (created, started, x.key, x.status, x.started_at) == (True, True, "pricing_page", "running", NOW)
+    assert x.variants == [{"key": "control", "weight": 50}, {"key": "annual_first", "weight": 50}]
+    y, created_again, started_again = service.seed_pricing_page(db, actor_id=None, now=NOW + timedelta(days=1))
+    assert (created_again, started_again, y.id, y.status, y.started_at) == (False, False, x.id, "running", NOW)
+    assert audit_actions(db, x.id) == ["experiment.create", "experiment.start"]
+
+
+def test_seed_pricing_page_starts_an_existing_draft_without_touching_it(db: Session) -> None:
+    uid = make_user(db, role="admin")
+    draft, _ = service.ensure_pricing_page(db, actor_id=uid)
+    service.update(db, draft.id, description="edited by an admin", variants=None, actor_id=uid)
+    x, created, started = service.seed_pricing_page(db, actor_id=uid, now=NOW)
+    assert (x.id, created, started, x.status, x.description) == (draft.id, False, True, "running", "edited by an admin")
+    assert audit_actions(db, x.id) == ["experiment.create", "experiment.update", "experiment.start"]
+    actor = db.execute(
+        text("SELECT actor_id FROM audit_log WHERE action = 'experiment.start' AND entity_id = :id"), {"id": x.id}
+    ).scalar_one()
+    assert actor == uid
+
+
+def test_seed_pricing_page_leaves_a_stopped_experiment_stopped(db: Session) -> None:
+    x, _, _ = service.seed_pricing_page(db, actor_id=None, now=NOW)
+    service.transition(db, x.id, "stop", actor_id=None, now=NOW + timedelta(days=7))
+    y, created, started = service.seed_pricing_page(db, actor_id=None, now=NOW + timedelta(days=8))
+    assert (y.id, created, started, y.status) == (x.id, False, False, "stopped")
+    assert audit_actions(db, x.id) == ["experiment.create", "experiment.start", "experiment.stop"]
+
+
+def test_seeded_pricing_page_assigns_and_records(db: Session) -> None:
+    service.seed_pricing_page(db, actor_id=None, now=NOW)
+    result = service.assign(db, key="pricing_page", visitor_id="visitor-seed-0000000000", user_id=None, now=NOW)
+    assert result.recorded and result.variant in {"control", "annual_first"}
+
+
 def test_assign_running_records_once_and_matches_hash(db: Session) -> None:
     uid = make_user(db)
     x = service.create(db, key="assign", description="", variants=AB, actor_id=None)

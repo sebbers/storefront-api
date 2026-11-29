@@ -195,6 +195,60 @@ def ensure_pricing_page(session: Session, *, actor_id: int | None) -> tuple[Expe
     return created, True
 
 
+def seed_pricing_page(session: Session, *, actor_id: int | None, now: datetime) -> tuple[ExperimentRow, bool, bool]:
+    """Make sure the "pricing_page" experiment (control / annual_first, 50/50) exists and is
+    running, for the deployed demo. Idempotent: returns (experiment, created, started).
+
+    - missing: created and started (two audit rows, experiment.create and experiment.start);
+    - draft: started;
+    - running: nothing changes;
+    - stopped: left stopped. A stopped experiment can't restart (its results are frozen), and
+      seeding must never undo an admin's decision; create a new experiment instead.
+    An existing experiment's description and variants are never overwritten either.
+
+    Concurrent calls: the INSERT ... ON CONFLICT lets one create it (the other waits for that
+    commit and inserts nothing), and the row lock serializes the start, so the second caller
+    sees it running and changes nothing."""
+    created_row = repo.insert_experiment(
+        session,
+        key=domain.PRICING_PAGE_KEY,
+        description=domain.PRICING_PAGE_DESCRIPTION,
+        variants=_variants_json(list(domain.PRICING_PAGE_VARIANTS)),
+    )
+    if created_row is not None:
+        audit.record(
+            session,
+            action="experiment.create",
+            entity_type="experiment",
+            entity_id=created_row.id,
+            actor_id=actor_id,
+            after=_snapshot(created_row),
+        )
+        experiment_id = created_row.id
+    else:
+        existing = repo.get_experiment_by_key(session, domain.PRICING_PAGE_KEY)
+        assert existing is not None  # the conflicting row is committed and visible to this statement
+        experiment_id = existing.id
+    current = _get(session, experiment_id, for_update=True)
+    started = False
+    if current.status == "draft":
+        current = repo.set_experiment_status(
+            session, experiment_id, status=domain.next_status(current.status, "start"), at=now
+        )
+        audit.record(
+            session,
+            action="experiment.start",
+            entity_type="experiment",
+            entity_id=experiment_id,
+            actor_id=actor_id,
+            before={"status": "draft"},
+            after={"status": current.status},
+        )
+        started = True
+    session.commit()
+    return current, created_row is not None, started
+
+
 # ---------- Visitors ----------
 
 

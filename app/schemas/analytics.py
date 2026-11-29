@@ -93,6 +93,12 @@ class ExperimentPreset(BaseModel):
     created: bool
 
 
+class ExperimentSeed(BaseModel):
+    experiment: Experiment
+    created: bool = Field(description="This call created the experiment")
+    started: bool = Field(description="This call moved it from draft to running")
+
+
 class Assignment(BaseModel):
     experiment_key: str
     variant: str
