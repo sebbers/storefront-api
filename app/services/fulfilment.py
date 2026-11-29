@@ -5,6 +5,16 @@ order) with the order row already locked. It is idempotent: if the order is alre
 state machine returns the same status and nothing else happens, so a redelivered webhook or a
 rerun job never assigns keys or sends a receipt twice (C1, C7).
 
+The same function pays orders outside the webhook flow (app/events.py): renewal and usage
+invoice orders charged off-session by the subscriptions and usage tracks. It is kind-aware:
+
+- checkout:   discount redemption, license keys, checkout receipt
+- redemption: license keys, receipt (a redeem code is the "payment")
+- renewal, invoice: only the state transition, the audit row and "order.paid". They deliver
+  no new keys (the subscription's keys came with its first order), redeem no discount code
+  (discount periods are the renewal engine's business) and get no checkout receipt: their
+  tracks send renewal_receipt / invoice emails from their own "order.paid" handling.
+
 Fulfilment never fails a paid order (SPEC "One-time checkout" step 5): if the key pool runs
 out, the order is still paid, the items without keys are listed in a `license_key_shortage`
 job that alerts the admin, and the customer's receipt says the keys are on their way.
@@ -45,8 +55,23 @@ class Fulfilment:
     shortages: list[Shortage]
 
 
+# Which order kinds get what when they are paid.
+DELIVERS_KEYS: frozenset[str] = frozenset({"checkout", "redemption"})
+REDEEMS_DISCOUNT: frozenset[str] = frozenset({"checkout"})
+SENDS_RECEIPT: frozenset[str] = frozenset({"checkout", "redemption"})
+
+
 def mark_order_paid(session: Session, order: Order, *, now: datetime, payment_id: int | None) -> bool:
-    """Move a locked order to paid and fulfil it. Returns False if it was already paid."""
+    """Move a locked order to paid and fulfil it. Returns False if it was already paid (or
+    refunded since), in which case nothing else happens: safe to call again for the same
+    payment, e.g. when a webhook arrives after an off-session charge was recorded.
+
+    The row is (re)locked and re-read here, so a caller holding a stale copy of the order
+    (read before another transaction paid it) can't pay it twice."""
+    locked = orders_repo.lock(session, order.id)
+    if locked is None:
+        raise LookupError(f"order {order.id} not found")
+    order = locked
     status: order_state.OrderStatus = order.status  # type: ignore[assignment]
     if status == "failed":
         status = order_state.next_status(status, "retry")  # a new attempt on the same order
@@ -66,13 +91,17 @@ def mark_order_paid(session: Session, order: Order, *, now: datetime, payment_id
     )
     log.info("order.status", order_id=order.id, from_status=order.status, to_status=new_status)
 
-    if order.discount_id is not None and not discounts.record_redemption(
-        session, discount_id=order.discount_id, user_id=order.user_id, order_id=order.id
+    if (
+        order.kind in REDEEMS_DISCOUNT
+        and order.discount_id is not None
+        and not discounts.record_redemption(
+            session, discount_id=order.discount_id, user_id=order.user_id, order_id=order.id
+        )
     ):
         log.warning("discount.cap_reached_after_payment", order_id=order.id, discount_id=order.discount_id)
 
     items = orders_repo.items(session, order.id)
-    result = assign_license_keys(session, items, now=now)
+    result = assign_license_keys(session, items, now=now) if order.kind in DELIVERS_KEYS else Fulfilment({}, [])
     if result.shortages:
         enqueue(
             session,
@@ -87,7 +116,8 @@ def mark_order_paid(session: Session, order: Order, *, now: datetime, payment_id
         log.warning("license_keys.shortage", order_id=order.id, missing=sum(s.missing for s in result.shortages))
 
     emit(session, "order.paid", order_id=order.id, user_id=order.user_id)
-    _enqueue_receipt(session, order, items, result)
+    if order.kind in SENDS_RECEIPT:
+        _enqueue_receipt(session, order, items, result)
     return True
 
 
@@ -117,6 +147,7 @@ def _enqueue_receipt(session: Session, order: Order, items: list[OrderItem], res
     downloads = {i.product_name: i.download_url for i in items if i.download_url}
     context: dict[str, Any] = {
         "order_number": order.number,
+        "kind": order.kind,
         "customer_name": contact.name,
         "currency": order.currency,
         "items": [

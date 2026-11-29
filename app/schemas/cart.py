@@ -39,8 +39,8 @@ class CartItemOut(BaseModel):
     interval_count: int
     trial_days: int
     quantity: int
-    unit_amount_cents: int
-    subtotal_cents: int
+    unit_amount_cents: int = Field(description="The catalog unit price (what each period costs after a trial)")
+    subtotal_cents: int = Field(description="Due today: unit price x quantity, or 0 for a line in a free trial")
     discount_cents: int
     line_total_cents: int
     available: bool = Field(description="False when the price or product is no longer sold; not in the totals")
@@ -66,7 +66,8 @@ class QuoteLineOut(BaseModel):
     product_id: int
     product_name: str
     quantity: int
-    unit_amount_cents: int
+    unit_amount_cents: int = Field(description="Charged today per unit: 0 for a recurring line in a free trial")
+    trial_days: int = Field(description="> 0: a free trial; the first charge happens when it ends")
     subtotal_cents: int
     discount_cents: int
     tax_cents: int

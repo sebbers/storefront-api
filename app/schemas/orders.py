@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.schemas.common import Address
 
@@ -16,10 +16,23 @@ class CheckoutIn(BaseModel):
 
 
 class CheckoutOut(BaseModel):
+    """What the frontend confirms, by `mode`:
+
+    - `payment`: confirm a PaymentIntent with `client_secret` (stripe.confirmPayment). The
+      order is paid when the payment_intent.succeeded webhook arrives; poll the order.
+    - `setup`: nothing is charged today (the order total is $0 because a subscription starts
+      with a free trial), but the card is needed for the first charge when the trial ends.
+      Confirm a SetupIntent with `client_secret` (stripe.confirmSetup). The order is paid when
+      the setup_intent.succeeded webhook saves the card; poll the order.
+    - `none`: a $0 order with nothing to charge later. It is already paid; `client_secret` is
+      null.
+    """
+
     order_number: str
     status: OrderStatusName
-    client_secret: str | None  # None for a $0 order, which is paid immediately
-    total_cents: int
+    mode: Literal["payment", "setup", "none"]
+    client_secret: str | None = Field(description="PaymentIntent (mode payment) or SetupIntent (mode setup) secret")
+    total_cents: int = Field(description="Charged today; 0 when every recurring line starts with a free trial")
     currency: str
 
 

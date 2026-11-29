@@ -1,6 +1,5 @@
 """Commerce test helpers: provider override, carts, checkout, webhooks, running jobs in-session."""
 
-import json
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -104,18 +103,8 @@ def send_webhook(
     created: int | None = None,
 ) -> Any:
     """Deliver a signed event. `created` is the provider's event time (Unix seconds), which
-    real Stripe events always carry; FakeProvider.signed_event leaves it out."""
-    if created is None:
-        body, signature = fake.signed_event(event_type, obj, event_id=event_id)
-    else:
-        event = {
-            "id": event_id or f"evt_{uuid.uuid4().hex[:16]}",
-            "type": event_type,
-            "created": created,
-            "data": {"object": obj},
-        }
-        body = json.dumps(event).encode()
-        signature = fake.sign(body)
+    every Stripe event carries; FakeProvider.signed_event defaults it to now."""
+    body, signature = fake.signed_event(event_type, obj, event_id=event_id, created=created)
     return client.post(
         "/api/v1/webhooks/stripe",
         content=body,

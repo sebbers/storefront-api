@@ -1,4 +1,6 @@
-"""Receipt for a paid order: items, totals, license keys and download links."""
+"""Receipt for a paid checkout or redemption order: items, totals, license keys, downloads.
+
+Renewal and invoice orders never get this template (fulfilment.SENDS_RECEIPT)."""
 
 from html import escape
 from typing import Any
@@ -16,7 +18,9 @@ def render(context: dict[str, Any]) -> tuple[str, str, str]:
     items: list[dict[str, Any]] = list(context.get("items", []))
     keys: list[dict[str, Any]] = list(context.get("license_keys", []))
     downloads: list[dict[str, Any]] = list(context.get("downloads", []))
-    subject = f"Your receipt for order {number}"
+    redemption = context.get("kind") == "redemption"
+    subject = f"Your order {number} is ready" if redemption else f"Your receipt for order {number}"
+    thanks = f"Your redeemed order {number} is ready." if redemption else f"Thanks for your order {number}."
 
     totals = [("Subtotal", context.get("subtotal_cents", 0))]
     if int(context.get("discount_cents", 0)):
@@ -26,7 +30,7 @@ def render(context: dict[str, Any]) -> tuple[str, str, str]:
     totals.append(("Total", context.get("total_cents", 0)))
 
     name = str(context.get("customer_name") or "").strip()
-    lines = [f"Hi {name}," if name else "Hi,", f"Thanks for your order {number}.", ""]
+    lines = [f"Hi {name}," if name else "Hi,", thanks, ""]
     lines += [f"{i['quantity']} x {i['product_name']}  {_money(i['line_total_cents'], currency)}" for i in items]
     lines += [""] + [f"{label}: {_money(cents, currency)}" for label, cents in totals]
     if keys:
@@ -68,7 +72,7 @@ def render(context: dict[str, Any]) -> tuple[str, str, str]:
     )
     html = (
         '<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;color:#111827">'
-        f"<h2>Thanks for your order {escape(number)}</h2>"
+        f"<h2>{escape(thanks)}</h2>"
         f'<table style="width:100%">{rows}</table><hr><table style="width:100%">{total_rows}</table>'
         f"{keys_html}{pending_html}{downloads_html}"
         f'<p><a href="{escape(str(context.get("order_url", "")))}">View your order</a></p></div>'

@@ -40,6 +40,7 @@ class CartItem:
     currency: str
     available: bool  # price active and product active
     delivers_license_key: bool
+    download_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,8 @@ def list_items(session: Session, cart_id: int) -> list[CartItem]:
             SELECT ci.id, ci.price_id, ci.quantity, p.id AS product_id, p.name AS product_name,
                    p.slug AS product_slug, pr.kind AS price_kind, pr.interval, pr.interval_count,
                    pr.trial_days, pr.amount_cents, pr.currency,
-                   (pr.active AND p.status = 'active') AS available, p.delivers_license_key
+                   (pr.active AND p.status = 'active') AS available, p.delivers_license_key,
+                   p.download_url
               FROM cart_items ci
               JOIN prices pr ON pr.id = ci.price_id
               JOIN products p ON p.id = pr.product_id
@@ -137,6 +139,7 @@ def list_items(session: Session, cart_id: int) -> list[CartItem]:
             currency=r.currency,
             available=bool(r.available),
             delivers_license_key=bool(r.delivers_license_key),
+            download_url=r.download_url,
         )
         for r in rows
     ]
