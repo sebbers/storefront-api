@@ -243,13 +243,25 @@ def set_products(session: Session, discount_id: int, ids: list[int]) -> None:
 # ---------------------------------------------------------------- redemptions
 
 
-def customer_redemptions(session: Session, discount_id: int, user_id: int) -> int:
+def customer_redemptions(
+    session: Session, discount_id: int, user_id: int, *, excluding_order: int | None = None
+) -> int:
+    """How many times this user has redeemed this discount (optionally not counting one order)."""
     return int(
         session.execute(
-            text("SELECT count(*) FROM discount_redemptions WHERE discount_id = :d AND user_id = :u"),
-            {"d": discount_id, "u": user_id},
+            text(
+                "SELECT count(*) FROM discount_redemptions WHERE discount_id = :d AND user_id = :u"
+                " AND (CAST(:o AS bigint) IS NULL OR order_id <> :o)"
+            ),
+            {"d": discount_id, "u": user_id, "o": excluding_order},
         ).scalar_one()
     )
+
+
+# Redemption timestamps come from the order's paid_at, which mark_order_paid set from the Clock
+# earlier in the same transaction (record_redemption's contract takes no `now`). now() is only
+# a fallback for an order that somehow isn't marked paid yet.
+_PAID_AT = "COALESCE((SELECT paid_at FROM orders WHERE id = :o), now())"
 
 
 def insert_redemption(session: Session, *, discount_id: int, user_id: int, order_id: int) -> bool:
@@ -257,9 +269,9 @@ def insert_redemption(session: Session, *, discount_id: int, user_id: int, order
     order waits on the unique index until the first transaction ends."""
     inserted = session.execute(
         text(
-            """
-            INSERT INTO discount_redemptions (discount_id, user_id, order_id)
-            VALUES (:d, :u, :o)
+            f"""
+            INSERT INTO discount_redemptions (discount_id, user_id, order_id, created_at)
+            VALUES (:d, :u, :o, {_PAID_AT})
             ON CONFLICT (discount_id, order_id) DO NOTHING
             RETURNING id
             """
@@ -276,21 +288,21 @@ def delete_redemption(session: Session, *, discount_id: int, order_id: int) -> N
     )
 
 
-def claim_slot(session: Session, discount_id: int) -> bool:
+def claim_slot(session: Session, discount_id: int, *, order_id: int) -> bool:
     """The C5 conditional update: take one redemption if the cap allows it. Concurrent callers
     queue on the row lock and re-check the condition against the committed count, so the last
     slot goes to exactly one of them. The CHECK (redemption_count <= max_redemptions) is the
-    backstop. Timestamps are the transaction's (record_redemption's contract has no clock)."""
+    backstop. updated_at is the paying order's paid_at (the Clock's time, see _PAID_AT)."""
     return (
         execute_count(
             session,
             text(
-                """
-                UPDATE discounts SET redemption_count = redemption_count + 1, updated_at = now()
+                f"""
+                UPDATE discounts SET redemption_count = redemption_count + 1, updated_at = {_PAID_AT}
                  WHERE id = :id AND (max_redemptions IS NULL OR redemption_count < max_redemptions)
                 """
             ),
-            {"id": discount_id},
+            {"id": discount_id, "o": order_id},
         )
         == 1
     )

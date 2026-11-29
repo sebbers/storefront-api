@@ -11,8 +11,14 @@ Redemption (SPEC "Discount limits", C5), when the order is paid, in that transac
 2. The conditional UPDATE takes one slot under the cap. Two orders paying for the last slot
    at the same moment queue on the discount's row lock; the second re-checks the condition
    against the committed count and matches nothing.
-3. If the cap was already reached, the row from step 1 is removed again, an audit note is
-   written and False is returned. The order stays paid: a paid order never fails.
+   Before step 1 the discount row is locked (SELECT ... FOR UPDATE), so redemptions of one
+   discount are serialized and the per-customer count in step 1b sees committed rivals.
+1b. If per_customer_limit is set and this user's redemptions for other orders already reach
+   it (two pending orders from one customer, both validated at checkout, then both paid),
+   the order isn't counted: audit note discount.customer_limit_reached, False.
+3. If the cap was already reached, the row from step 1 is removed again, an audit note
+   (discount.cap_reached) is written and False is returned. The order stays paid: a paid
+   order never fails.
 """
 
 from dataclasses import dataclass
@@ -98,28 +104,57 @@ def evaluate_discount(
 
 def record_redemption(session: Session, *, discount_id: int, user_id: int, order_id: int) -> bool:
     """Called when the order is paid, in that transaction. Claims one redemption with a
-    conditional UPDATE (C5). Returns False if the cap was already reached; the order stays
-    paid either way (never fail a paid order). Idempotent per order."""
+    conditional UPDATE (C5) and re-checks the per-customer limit. Returns False if the cap or
+    the customer's limit was already reached; the order stays paid either way (never fail a
+    paid order). Idempotent per order."""
+    # Serialize every redemption of this discount on its row lock. The per-customer count below
+    # is a new statement, so under READ COMMITTED it sees a competing payment's committed row.
+    found = repo.lock(session, discount_id)
+    if found is None:  # orders.discount_id is a foreign key; kept for safety
+        log.warning("discount.redemption_missing_discount", discount_id=discount_id, order_id=order_id)
+        return False
     if not repo.insert_redemption(session, discount_id=discount_id, user_id=user_id, order_id=order_id):
         log.info("discount.redemption_already_recorded", discount_id=discount_id, order_id=order_id)
         return True
-    if repo.claim_slot(session, discount_id):
+    limit = found.per_customer_limit
+    if (
+        limit is not None
+        and repo.customer_redemptions(session, discount_id, user_id, excluding_order=order_id) >= limit
+    ):
+        _not_redeemed(
+            session,
+            action="discount.customer_limit_reached",
+            discount_id=discount_id,
+            user_id=user_id,
+            order_id=order_id,
+            note="Order paid after the customer had used the discount as many times as allowed;"
+            " redemption not recorded",
+        )
+        return False
+    if repo.claim_slot(session, discount_id, order_id=order_id):
         log.info("discount.redeemed", discount_id=discount_id, order_id=order_id, user_id=user_id)
         return True
+    _not_redeemed(
+        session,
+        action="discount.cap_reached",
+        discount_id=discount_id,
+        user_id=user_id,
+        order_id=order_id,
+        note="Order paid after the discount's redemption cap was reached; redemption not recorded",
+    )
+    return False
+
+
+def _not_redeemed(session: Session, *, action: str, discount_id: int, user_id: int, order_id: int, note: str) -> None:
     repo.delete_redemption(session, discount_id=discount_id, order_id=order_id)
     audit.record(
         session,
-        action="discount.cap_reached",
+        action=action,
         entity_type="order",
         entity_id=order_id,
-        after={
-            "discount_id": discount_id,
-            "user_id": user_id,
-            "note": "Order paid after the discount's redemption cap was reached; redemption not recorded",
-        },
+        after={"discount_id": discount_id, "user_id": user_id, "note": note},
     )
-    log.warning("discount.cap_reached", discount_id=discount_id, order_id=order_id)
-    return False
+    log.warning(action, discount_id=discount_id, order_id=order_id, user_id=user_id)
 
 
 # ---------------------------------------------------------------- admin

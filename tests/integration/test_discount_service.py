@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from app.domain.lines import PricedLine
 from app.errors import AppError
-from app.services import discounts
+from app.repositories import orders as orders_repo
+from app.services import discounts, fulfilment
 from tests.factories import login, make_product, make_user
 from tests.factories.commerce import (
     add_to_cart,
@@ -149,6 +150,72 @@ def test_record_redemption_over_the_cap_returns_false_and_audits(db: Session) ->
     (note,) = audit_rows(db, "discount.cap_reached")
     assert note.entity_type == "order" and note.entity_id == second
     assert note.after["discount_id"] == discount_id
+
+
+def test_per_customer_limit_is_rechecked_when_a_second_pending_order_is_paid(db: Session) -> None:
+    """Both orders passed evaluate_discount at checkout (nothing redeemed yet), then both get
+    paid: only the first counts against a once-per-customer code, the second stays paid."""
+    buyer, other = make_user(db), make_user(db)
+    discount_id = make_discount(db, code="ONCEONLY", per_customer_limit=1)
+    first = make_order(db, buyer, discount_id=discount_id)
+    second = make_order(db, buyer, discount_id=discount_id)
+    assert discounts.record_redemption(db, discount_id=discount_id, user_id=buyer, order_id=first)
+    assert not discounts.record_redemption(db, discount_id=discount_id, user_id=buyer, order_id=second)
+    # A replay of the first order is still idempotent, and other customers are unaffected.
+    assert discounts.record_redemption(db, discount_id=discount_id, user_id=buyer, order_id=first)
+    assert discounts.record_redemption(
+        db, discount_id=discount_id, user_id=other, order_id=make_order(db, other, discount_id=discount_id)
+    )
+    assert discount_row(db, discount_id).redemption_count == 2
+    rows = db.execute(
+        text("SELECT user_id, order_id FROM discount_redemptions WHERE discount_id = :d ORDER BY id"),
+        {"d": discount_id},
+    ).all()
+    assert [(r.user_id, r.order_id) for r in rows if r.user_id == buyer] == [(buyer, first)]
+    (note,) = audit_rows(db, "discount.customer_limit_reached")
+    assert note.entity_type == "order" and note.entity_id == second
+    assert note.after["discount_id"] == discount_id and note.after["user_id"] == buyer
+    assert audit_rows(db, "discount.cap_reached") == []
+
+
+def test_per_customer_limit_above_one_allows_that_many(db: Session) -> None:
+    buyer = make_user(db)
+    discount_id = make_discount(db, per_customer_limit=2, max_redemptions=10)
+    results = [
+        discounts.record_redemption(
+            db, discount_id=discount_id, user_id=buyer, order_id=make_order(db, buyer, discount_id=discount_id)
+        )
+        for _ in range(3)
+    ]
+    assert results == [True, True, False]
+    assert discount_row(db, discount_id).redemption_count == 2
+
+
+def test_redemption_timestamps_are_the_orders_paid_at_from_the_clock(db: Session) -> None:
+    """mark_order_paid's `now` (the Clock) dates the redemption row and the discount's
+    updated_at, not the database's transaction time."""
+    buyer = make_user(db)
+    _, price = make_product(db)
+    discount_id = make_discount(db, max_redemptions=10)
+    order_id = make_order(db, buyer, discount_id=discount_id)
+    db.execute(
+        text(
+            "INSERT INTO order_items (order_id, product_id, price_id, product_name, price_kind, unit_amount_cents,"
+            " quantity, line_total_cents) SELECT :o, product_id, id, 'X', 'one_time', 1000, 1, 1000"
+            " FROM prices WHERE id = :p"
+        ),
+        {"o": order_id, "p": price},
+    )
+    frozen = NOW - timedelta(days=400)  # far from the transaction's now()
+    order = orders_repo.lock(db, order_id)
+    assert order is not None
+    assert fulfilment.mark_order_paid(db, order, now=frozen, payment_id=None)
+    created = db.execute(
+        text("SELECT created_at FROM discount_redemptions WHERE order_id = :o"), {"o": order_id}
+    ).scalar_one()
+    assert created == frozen
+    assert discount_row(db, discount_id).updated_at == frozen
+    assert order.paid_at is None and (orders_repo.get(db, order_id) or order).paid_at == frozen
 
 
 # ---------------------------------------------------------------- through checkout
