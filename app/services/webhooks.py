@@ -12,9 +12,11 @@ order, all in the job's one transaction. Then it marks the event processed.
 
 Saved cards: when payment_intent.succeeded pays an order with recurring lines, or
 setup_intent.succeeded completes a free-trial checkout, the card is saved to payment_methods
-(the first one becomes the user's default) before the order is marked paid, so "order.paid"
-subscribers (subscriptions) find it. Its details come from the provider, fetched by
-`card_to_save` BEFORE the job locks anything: no provider call while holding row locks.
+and becomes the user's default before the order is marked paid, so "order.paid" subscribers
+(subscriptions, which read the default card) charge the card entered at checkout. A
+setup_intent.succeeded without a payment method pays nothing and is flagged. The card's
+details come from the provider, fetched by `card_to_save` BEFORE the job locks anything: no
+provider call while holding row locks.
 
 Refunds: charge.refunded (each refund it lists) and refund events (charge.refund.updated,
 refund.created/updated/failed) are reconciled by services/refunds.reconcile.
@@ -317,10 +319,19 @@ def _apply_intent_event(
     return None
 
 
+MAKE_DEFAULT_ATTEMPTS = 3
+
+
 def _save_card(
     session: Session, obj: dict[str, Any], *, order: orders_repo.Order, provider: str, card: CardDetails | None
 ) -> None:
-    """Save the event's card for the order's user (once), default if they have none yet."""
+    """Save the event's card for the order's user (once) and make it their default.
+
+    Only orders with recurring lines (or a free trial) get here, and the subscriptions track
+    starts the subscription on "order.paid" with the user's default card. So the card the
+    customer just entered at checkout must be that default, even when they already had one:
+    otherwise the subscription, and the first charge after a trial, would go on an older card.
+    Existing subscriptions keep their own payment_method_id and are not affected."""
     pm = _payment_method_id(obj)
     if pm is None:
         log.warning("payment_method.missing", order_id=order.id, object_id=obj.get("id"))
@@ -339,19 +350,22 @@ def _save_card(
         exp_month=card.exp_month,
         exp_year=card.exp_year,
     )
-    if new_id is None:
-        log.info("payment_method.already_saved", order_id=order.id)
-        return
-    try:
-        with session.begin_nested():  # a concurrent default for the same user loses cleanly
-            is_default = payments_repo.make_default_if_none(session, user_id=order.user_id, payment_method_id=new_id)
-    except IntegrityError:
-        is_default = False
+    saved_id = new_id
+    if saved_id is None:
+        existing = payments_repo.find_payment_method(session, pm)
+        if existing is None or existing.user_id != order.user_id or existing.detached:
+            log.warning("payment_method.not_reusable", order_id=order.id, payment_method=pm)
+            return
+        if existing.is_default:
+            log.info("payment_method.already_saved", order_id=order.id)
+            return
+        saved_id = existing.id
+    is_default = _make_default(session, user_id=order.user_id, payment_method_id=saved_id)
     audit.record(
         session,
-        action="payment_method.saved",
+        action="payment_method.saved" if new_id is not None else "payment_method.made_default",
         entity_type="payment_method",
-        entity_id=new_id,
+        entity_id=saved_id,
         after={
             "user_id": order.user_id,
             "order_id": order.id,
@@ -360,7 +374,19 @@ def _save_card(
             "is_default": is_default,
         },
     )
-    log.info("payment_method.saved", order_id=order.id, payment_method_id=new_id, is_default=is_default)
+    log.info("payment_method.saved", order_id=order.id, payment_method_id=saved_id, is_default=is_default)
+
+
+def _make_default(session: Session, *, user_id: int, payment_method_id: int) -> bool:
+    """Another checkout's webhook making a card default for the same user at the same moment
+    loses on the one-default index; retry in a fresh savepoint, which then sees its commit."""
+    for attempt in range(MAKE_DEFAULT_ATTEMPTS):
+        try:
+            with session.begin_nested():
+                return payments_repo.make_default(session, user_id=user_id, payment_method_id=payment_method_id)
+        except IntegrityError:
+            log.info("payment_method.default_race", user_id=user_id, attempt=attempt + 1)
+    return False
 
 
 def _apply_setup_succeeded(
@@ -386,6 +412,9 @@ def _apply_setup_succeeded(
         reason = "setup_customer_mismatch"
     elif order.status == "canceled":
         reason = "setup_after_cancel"
+    elif _payment_method_id(obj) is None and order.status == "pending":
+        # A trial with no card would reach its end with nothing to charge.
+        reason = "setup_without_payment_method"
     if reason is not None:
         audit.record(
             session,

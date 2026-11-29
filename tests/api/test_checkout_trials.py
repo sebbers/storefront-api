@@ -2,7 +2,7 @@
 
 A recurring line whose price has trial_days > 0 costs $0 today. A $0 order with such a line
 still collects the card: mode "setup" with a SetupIntent, paid by setup_intent.succeeded.
-Cards are saved (the first one as the default) before "order.paid" fires, fetched from the
+Cards are saved (and become the user's default) before "order.paid" fires, fetched from the
 provider before the webhook job locks anything."""
 
 from collections.abc import Iterator
@@ -265,9 +265,11 @@ def test_one_time_orders_save_no_card(shop: TestClient, db: Session, buyer: int,
     assert cards(db, buyer) == [] and not any(c[0] == "get_payment_method" for c in fake.calls)
 
 
-def test_second_card_is_not_the_default_and_a_known_card_is_not_duplicated(
-    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+def test_card_entered_at_checkout_becomes_the_default_before_order_paid(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider, cards_at_order_paid: list[list[Any]]
 ) -> None:
+    """The subscriptions track starts the subscription with the user's default card on
+    "order.paid": it must be the card just entered, not an older one (which may have expired)."""
     db.execute(
         text(
             "INSERT INTO payment_methods (user_id, provider, provider_payment_method_id, brand, last4, is_default)"
@@ -280,14 +282,80 @@ def test_second_card_is_not_the_default_and_a_known_card_is_not_duplicated(
     first = checkout(shop)["order_number"]
     deliver(shop, db, fake, "payment_intent.succeeded", intent_object(db, first, payment_method="pm_card_visa"))
     assert [(c.provider_payment_method_id, c.is_default) for c in cards(db, buyer)] == [
-        ("pm_existing", True),
+        ("pm_existing", False),
+        ("pm_card_visa", True),
+    ]
+    assert sorted(cards_at_order_paid[-1]) == [("pm_card_visa", True), ("pm_existing", False)]
+
+
+def test_known_card_used_again_is_not_duplicated_and_becomes_the_default_again(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    recurring = make_product(db, amount_cents=1500, kind="recurring", interval="month")[1]
+    add_to_cart(shop, recurring)
+    first = checkout(shop)["order_number"]
+    deliver(shop, db, fake, "payment_intent.succeeded", intent_object(db, first, payment_method="pm_card_visa"))
+    add_to_cart(shop, make_product(db, amount_cents=2000, kind="recurring", interval="month")[1])
+    second = checkout(shop)["order_number"]
+    deliver(shop, db, fake, "payment_intent.succeeded", intent_object(db, second, payment_method="pm_card_mastercard"))
+    assert [(c.provider_payment_method_id, c.is_default) for c in cards(db, buyer)] == [
         ("pm_card_visa", False),
+        ("pm_card_mastercard", True),
     ]
 
     add_to_cart(shop, make_product(db, amount_cents=2500, kind="recurring", interval="year")[1])
-    second = checkout(shop)["order_number"]
-    deliver(shop, db, fake, "payment_intent.succeeded", intent_object(db, second, payment_method="pm_card_visa"))
-    assert order_row(db, second).status == "paid" and len(cards(db, buyer)) == 2
+    third = checkout(shop)["order_number"]
+    deliver(shop, db, fake, "payment_intent.succeeded", intent_object(db, third, payment_method="pm_card_visa"))
+    assert order_row(db, third).status == "paid"
+    assert [(c.provider_payment_method_id, c.is_default) for c in cards(db, buyer)] == [
+        ("pm_card_visa", True),
+        ("pm_card_mastercard", False),
+    ]
+    actions = (
+        db.execute(text("SELECT action FROM audit_log WHERE entity_type = 'payment_method' ORDER BY id"))
+        .scalars()
+        .all()
+    )
+    assert actions == ["payment_method.saved", "payment_method.saved", "payment_method.made_default"]
+
+
+def test_card_saved_by_another_user_is_not_taken_over(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    other = make_user(db, email="other@example.com")
+    db.execute(
+        text(
+            "INSERT INTO payment_methods (user_id, provider, provider_payment_method_id, brand, last4, is_default)"
+            " VALUES (:u, 'fake', 'pm_card_visa', 'visa', '4242', false)"
+        ),
+        {"u": other},
+    )
+    add_to_cart(shop, make_product(db, amount_cents=1500, kind="recurring", interval="month")[1])
+    number = checkout(shop)["order_number"]
+    deliver(shop, db, fake, "payment_intent.succeeded", intent_object(db, number, payment_method="pm_card_visa"))
+    assert order_row(db, number).status == "paid"
+    assert cards(db, buyer) == []
+    assert [c.is_default for c in cards(db, other)] == [False]
+
+
+def test_setup_without_a_payment_method_does_not_start_the_trial(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider, cards_at_order_paid: list[list[Any]]
+) -> None:
+    add_to_cart(shop, trial_price(db))
+    number = checkout(shop)["order_number"]
+    obj = setup_object(db, number)
+    del obj["payment_method"]
+    deliver(shop, db, fake, "setup_intent.succeeded", obj)
+    deliver(shop, db, fake, "setup_intent.succeeded", {**setup_object(db, number), "payment_method": None})
+
+    assert order_row(db, number).status == "pending"
+    assert cards(db, buyer) == [] and cards_at_order_paid == []
+    notes = db.execute(text("SELECT last_error FROM webhook_events ORDER BY id")).scalars().all()
+    assert notes == ["needs_review: setup_without_payment_method"] * 2
+    reasons = (
+        db.execute(text("SELECT after->>'reason' FROM audit_log WHERE action = 'order.needs_review'")).scalars().all()
+    )
+    assert reasons == ["setup_without_payment_method"] * 2
 
 
 def test_expanded_payment_method_object_is_accepted(
@@ -317,3 +385,65 @@ def test_provider_failure_fetching_the_card_retries_the_job(
     event = db.execute(text("SELECT processed_at, last_error FROM webhook_events")).one()
     assert event.processed_at is None and "Stripe is down" in event.last_error
     assert order_row(db, number).status == "pending"
+
+
+# --- abandoned free-trial checkouts ---------------------------------------------------------
+
+
+def _age(db: Session, number: str, hours: int) -> None:
+    db.execute(
+        text("UPDATE orders SET created_at = now() - make_interval(hours => :h) WHERE number = :n"),
+        {"h": hours, "n": number},
+    )
+
+
+def test_trial_order_whose_card_never_comes_is_canceled_after_a_day(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider, cards_at_order_paid: list[list[Any]]
+) -> None:
+    from datetime import UTC, datetime
+
+    from app.clock import FrozenClock
+    from app.jobs.registry import get_handler, periodic_jobs
+
+    add_to_cart(shop, trial_price(db))
+    key = "abandoned-trial-checkout"
+    stale = checkout(shop, key=key)["order_number"]
+    _age(db, stale, 25)
+    add_to_cart(shop, trial_price(db, amount=900))
+    fresh = checkout(shop)["order_number"]
+    _age(db, fresh, 2)
+    add_to_cart(shop, make_product(db, amount_cents=0)[1])
+    free = checkout(shop)["order_number"]  # $0, no card needed: paid at once
+    _age(db, free, 48)
+
+    assert "checkout_expire_setups" in {p.kind for p in periodic_jobs()}
+    handler = get_handler("checkout_expire_setups")
+    assert handler is not None
+    handler(db, {"bucket": 1}, FrozenClock(datetime.now(UTC)))
+
+    assert order_row(db, stale).status == "canceled"
+    assert order_row(db, fresh).status == "pending"
+    assert order_row(db, free).status == "paid"
+    reasons = (
+        db.execute(
+            text("SELECT after->>'reason' FROM audit_log WHERE action = 'order.canceled' AND entity_id = :id"),
+            {"id": order_row(db, stale).id},
+        )
+        .scalars()
+        .all()
+    )
+    assert reasons == ["setup_abandoned"]
+
+    # The client replaying its checkout gets 409, not the SetupIntent of a dead order.
+    res = shop.post("/api/v1/checkout", json={"billing_address": ADDRESS}, headers={"Idempotency-Key": key})
+    assert res.status_code == 409 and res.json()["error"]["code"] == "order_canceled"
+
+    # A card confirmed after that does not start the trial: it is flagged.
+    paid_before = len(cards_at_order_paid)  # the $0 order above was paid
+    deliver(shop, db, fake, "setup_intent.succeeded", setup_object(db, stale))
+    assert order_row(db, stale).status == "canceled" and len(cards_at_order_paid) == paid_before
+    assert cards(db, buyer) == []
+    assert db.execute(text("SELECT last_error FROM webhook_events")).scalar() == "needs_review: setup_after_cancel"
+
+    # Running the job again changes nothing.
+    assert payment_handlers.checkout.expire_abandoned_setups(db, now=datetime.now(UTC)) == 0

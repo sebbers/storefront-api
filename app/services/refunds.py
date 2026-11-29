@@ -19,12 +19,24 @@ POST /admin/orders/{order_id}/refunds, in order:
 Provider webhooks (charge.refunded, charge.refund.updated, refund.*) go through `reconcile`:
 a refund made in the provider's dashboard gets a row of its own, a pending one is settled,
 and one we already settled is left alone, so a webhook after our own API call changes
-nothing. Everything after step 2 is idempotent, keyed on the refund row's status, which only
-ever leaves `pending` once, under its row lock.
+nothing. Everything after step 2 is idempotent, keyed on the refund row's status, which
+normally leaves `pending` once, under its row lock. Two late outcomes are real money
+movements, not duplicates, and are never dropped:
+
+- failed -> succeeded (we recorded a failure, the provider made the refund anyway): the refund
+  becomes succeeded and the order transitions, key revocation, events and email all run, and
+  it is flagged refund.needs_review (with an over_payment note if that now exceeds the payment).
+- succeeded -> failed (the refund bounced later, e.g. a closed card): the refund stays
+  succeeded in our books, its failure_message records the provider's reason, and it is
+  flagged refund.needs_review for a person to follow up with the customer.
+
+Recovery (`retry_stale_pending`, a periodic job): a pending refund left by a transient error
+and never retried is retried with its own provider key while the provider still honours it;
+an older one is flagged refund.needs_review (it stays pending: its amount stays reserved).
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import structlog
@@ -65,8 +77,21 @@ TRANSIENT_PROVIDER_ERRORS = frozenset(
         "rate_limit",
         "lock_timeout",
         "Timeout",
+        # Stripe's idempotency errors: another request with the same key is still running
+        # (idempotency_key_in_use), or the key was reused with other parameters. Either way a
+        # refund may exist under that key, so failing ours would free money already sent back.
+        "IdempotencyError",
+        "idempotency_error",
+        "idempotency_key_in_use",
     }
 )
+
+# A pending refund this old with no answer is retried by the `refunds_retry_pending` job with
+# its own provider key (refund:<id>), which the provider honours for 24 hours. Past that a
+# retry could refund twice, so an older one is flagged for review instead.
+RETRY_PENDING_AFTER = timedelta(minutes=5)
+PROVIDER_KEY_TTL = timedelta(hours=23)  # a margin inside the provider's 24 hours
+STALE_BATCH = 50
 
 RefundStatus = Literal["pending", "succeeded", "failed"]
 _PROVIDER_STATUS: dict[str, RefundStatus] = {
@@ -267,7 +292,30 @@ def settle(
     failure_message: str | None = None,
 ) -> Refund:
     """Record the provider's outcome for a refund, in the caller's transaction. Idempotent: a
-    refund leaves `pending` once; after that a repeated or late outcome changes nothing."""
+    repeated outcome changes nothing; a contradicting late one is handled (module docstring)."""
+    refund, _note = settle_with_note(
+        session,
+        refund_id=refund_id,
+        status=status,
+        provider_refund_id=provider_refund_id,
+        actor=actor,
+        now=now,
+        failure_message=failure_message,
+    )
+    return refund
+
+
+def settle_with_note(
+    session: Session,
+    *,
+    refund_id: int,
+    status: RefundStatus,
+    provider_refund_id: str | None,
+    actor: int | None,
+    now: datetime,
+    failure_message: str | None = None,
+) -> tuple[Refund, str | None]:
+    """`settle`, plus a note for the webhook event when the outcome needs a person."""
     current = refunds_repo.get(session, refund_id)
     if current is None:
         raise LookupError(f"refund {refund_id} not found")
@@ -284,10 +332,16 @@ def settle(
             status, provider_refund_id = "failed", None
             failure_message = f"recorded as refund {other.id} from the provider's webhook"
 
+    if refund.status == "failed" and status == "succeeded":
+        return _succeeded_after_failure(
+            session, refund, payment, provider_refund_id=provider_refund_id, actor=actor, now=now
+        )
+    if refund.status == "succeeded" and status == "failed":
+        return refund_failed_after_success(session, refund, reason=failure_message, now=now)
     if refund.status != "pending":
         if refund.status != status:
             log.warning("refund.late_outcome_ignored", refund_id=refund.id, status=refund.status, reported=status)
-        return refund
+        return refund, None
     if status == "pending":
         if provider_refund_id and refund.provider_refund_id is None:
             refund = refunds_repo.set_result(
@@ -295,10 +349,10 @@ def settle(
                 refund.id,
                 status="pending",
                 provider_refund_id=provider_refund_id,
-                failure_message=None,
+                failure_message=refund.failure_message,
                 now=now,
             )
-        return refund
+        return refund, None
 
     updated = refunds_repo.set_result(
         session,
@@ -325,7 +379,77 @@ def settle(
     log.info("refund.status", refund_id=refund.id, status=status)
     if status == "succeeded":
         _apply_to_order(session, updated, payment, actor=actor, now=now)
-    return updated
+    return updated, None
+
+
+def _needs_review(session: Session, refund: Refund, *, reason: str, detail: dict[str, Any]) -> str:
+    audit.record(
+        session,
+        action="refund.needs_review",
+        entity_type="refund",
+        entity_id=refund.id,
+        after={"reason": reason, "payment_id": refund.payment_id, "amount_cents": refund.amount_cents, **detail},
+    )
+    log.error("refund.needs_review", refund_id=refund.id, reason=reason, **detail)
+    return f"needs_review: refund {refund.id} {reason}"
+
+
+def _succeeded_after_failure(
+    session: Session,
+    refund: Refund,
+    payment: Payment,
+    *,
+    provider_refund_id: str | None,
+    actor: int | None,
+    now: datetime,
+) -> tuple[Refund, str | None]:
+    """We recorded a failure (a provider error we took as final), but the provider made the
+    refund: the money went back, so the books must say so. Locks already held by the caller."""
+    updated = refunds_repo.set_result(
+        session,
+        refund.id,
+        status="succeeded",
+        provider_refund_id=provider_refund_id,
+        failure_message=None,
+        now=now,
+    )
+    audit.record(
+        session,
+        action="refund.succeeded",
+        entity_type="refund",
+        entity_id=refund.id,
+        actor_id=actor,
+        before={"status": "failed", "failure_message": refund.failure_message},
+        after={
+            "status": "succeeded",
+            "provider_refund_id": updated.provider_refund_id,
+            "amount_cents": updated.amount_cents,
+        },
+    )
+    committed = refunds_repo.committed_cents(session, payment.id)
+    detail: dict[str, Any] = {"earlier_failure": refund.failure_message, "provider_refund_id": provider_refund_id}
+    reason = "succeeded_after_failed"
+    if committed > payment.amount_cents:
+        reason = "succeeded_after_failed_over_payment"
+        detail |= {"committed_cents": committed, "payment_amount_cents": payment.amount_cents}
+    note = _needs_review(session, updated, reason=reason, detail=detail)
+    _apply_to_order(session, updated, payment, actor=actor, now=now)
+    return updated, note
+
+
+def refund_failed_after_success(
+    session: Session, refund: Refund, *, reason: str | None, now: datetime
+) -> tuple[Refund, str | None]:
+    """The provider reports a refund we recorded as succeeded has failed after all (e.g. the
+    card was closed): the customer never got the money. Keep the books as they are (reversing
+    the order transitions and key revocation is a person's call) but record the reason on the
+    refund and flag it, once."""
+    marker = f"provider reported failed after success: {reason or 'no reason given'}"
+    if refund.failure_message == marker:
+        return refund, f"needs_review: refund {refund.id} failed_after_succeeded"
+    updated = refunds_repo.set_note(session, refund.id, note=marker, now=now)
+    note = _needs_review(session, updated, reason="failed_after_succeeded", detail={"failure_reason": reason})
+    return updated, note
 
 
 def _apply_to_order(session: Session, refund: Refund, payment: Payment, *, actor: int | None, now: datetime) -> None:
@@ -474,7 +598,7 @@ def reconcile(
             after={"reason": "amount_mismatch", "provider_amount_cents": amount, "amount_cents": refund.amount_cents},
         )
     failure = refund_obj.get("failure_reason")
-    settle(
+    _settled, settle_note = settle_with_note(
         session,
         refund_id=refund.id,
         status=status,
@@ -483,7 +607,66 @@ def reconcile(
         now=now,
         failure_message=str(failure) if failure else "failed at the provider",
     )
-    return note
+    notes = [n for n in (note, settle_note) if n]
+    return "; ".join(notes) if notes else None
+
+
+# --- recovering refunds nobody finished ----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StaleSweep:
+    retried: int = 0
+    still_pending: int = 0
+    flagged: int = 0
+
+
+def retry_stale_pending(session: Session, provider: PaymentProvider, *, now: datetime) -> StaleSweep:
+    """The `refunds_retry_pending` job. A pending refund older than RETRY_PENDING_AFTER that has
+    no provider id never got an answer (a transient error the admin didn't retry): call the
+    provider again with its own key, which returns the refund it already made, if any, rather
+    than making another. Past PROVIDER_KEY_TTL the key may be forgotten, so the refund is
+    flagged instead. One with a provider id is waiting for its webhook; flagged when that
+    never comes. Commits per refund."""
+    candidates = refunds_repo.stale_pending(session, before=now - RETRY_PENDING_AFTER, limit=STALE_BATCH)
+    session.commit()
+    retried = still_pending = flagged = 0
+    for candidate in candidates:
+        age = now - candidate.created_at
+        if candidate.provider_refund_id is None and age < PROVIDER_KEY_TTL:
+            refund = refunds_repo.get(session, candidate.id)
+            if refund is None or refund.status != "pending":
+                session.commit()
+                continue
+            log.info("refund.retry_stale", refund_id=refund.id, age_seconds=int(age.total_seconds()))
+            try:
+                outcome = _call_provider(session, provider, refund, actor=None, now=now)
+            except AppError:
+                session.rollback()
+                still_pending += 1
+                continue
+            retried += 1
+            if outcome.status == "pending":
+                still_pending += 1
+            continue
+        if age < PROVIDER_KEY_TTL:
+            continue  # the provider has it; its webhook will settle it
+        refunds_repo.lock(session, candidate.id)
+        refund = refunds_repo.get(session, candidate.id)
+        if refund is None or refund.status != "pending" or refund.failure_message is not None:
+            session.commit()
+            continue
+        reason = "stale_pending_no_answer" if refund.provider_refund_id is None else "stale_pending_no_webhook"
+        refunds_repo.set_note(session, refund.id, note=f"needs_review: {reason}", now=now)
+        _needs_review(
+            session,
+            refund,
+            reason=reason,
+            detail={"age_hours": int(age.total_seconds() // 3600), "provider_refund_id": refund.provider_refund_id},
+        )
+        session.commit()
+        flagged += 1
+    return StaleSweep(retried=retried, still_pending=still_pending, flagged=flagged)
 
 
 # --- reads -------------------------------------------------------------------------------------

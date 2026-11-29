@@ -67,6 +67,28 @@ def test_retry_resuming_a_canceled_order_is_409_order_canceled(
     assert db.execute(text("SELECT count(*) FROM payments")).scalar_one() == 0
 
 
+def test_replay_of_a_completed_checkout_whose_order_was_canceled_is_409(
+    shop: TestClient, db: Session, fake: FakeProvider
+) -> None:
+    login(shop, db, make_user(db))
+    add_to_cart(shop, make_product(db, amount_cents=1500)[1])
+    first = post(shop)
+    assert first.status_code == 201 and first.json()["client_secret"]
+    assert post(shop).json() == first.json()  # a plain replay while the order is payable
+
+    db.execute(text("UPDATE orders SET status = 'canceled'"))  # e.g. payment_intent.canceled
+    res = post(shop)
+    assert res.status_code == 409 and res.json()["error"]["code"] == "order_canceled"
+
+
+def test_replay_of_a_paid_free_order_still_replays(shop: TestClient, db: Session, fake: FakeProvider) -> None:
+    login(shop, db, make_user(db))
+    add_to_cart(shop, make_product(db, amount_cents=0)[1])
+    first = post(shop)
+    assert first.status_code == 201 and first.json()["mode"] == "none"
+    assert post(shop).json() == first.json()
+
+
 def test_retry_resuming_a_pending_order_still_works(shop: TestClient, db: Session, fake: FakeProvider) -> None:
     login(shop, db, make_user(db))
     add_to_cart(shop, make_product(db, amount_cents=1500)[1])

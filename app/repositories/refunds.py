@@ -157,3 +157,36 @@ def for_order(session: Session, order_id: int) -> list[Refund]:
         {"o": order_id},
     ).all()
     return [_refund(r) for r in rows]
+
+
+def stale_pending(session: Session, *, before: datetime, limit: int) -> list[Refund]:
+    """Pending refunds created before `before` that nobody has flagged yet (a flagged one
+    carries a failure_message while still pending), oldest first."""
+    rows = session.execute(
+        text(
+            f"""
+            SELECT {_COLUMNS} FROM refunds
+             WHERE status = 'pending' AND created_at < :before AND failure_message IS NULL
+             ORDER BY created_at, id
+             LIMIT :limit
+            """
+        ),
+        {"before": before, "limit": limit},
+    ).all()
+    return [_refund(r) for r in rows]
+
+
+def set_note(session: Session, refund_id: int, *, note: str, now: datetime) -> Refund:
+    """Keep a note on the refund (shown as failure_message) without changing its status: a
+    refund flagged for review."""
+    row = session.execute(
+        text(
+            f"""
+            UPDATE refunds SET failure_message = :msg, updated_at = :now
+             WHERE id = :id
+            RETURNING {_COLUMNS}
+            """
+        ),
+        {"msg": note, "now": now, "id": refund_id},
+    ).one()
+    return _refund(row)

@@ -19,19 +19,25 @@ POST /checkout, in order:
 4. ONE transaction: insert the payments row, store the response on the idempotency key. If
    our lease on the key was lost meanwhile, roll back and answer request_in_progress.
 
-A retry that resumes an order which was canceled since (its intent canceled) gets 409
-order_canceled rather than a client_secret that can never be confirmed.
+A retry that resumes or replays an order which was canceled since (its intent canceled, or
+its free trial expired) gets 409 order_canceled rather than a client_secret that can never
+be confirmed.
+
+A free-trial order whose SetupIntent is never confirmed would stay pending forever: the
+`checkout_expire_setups` job cancels it after SETUP_EXPIRES_AFTER. A card confirmed after
+that is flagged by the webhook (setup_after_cancel) instead of starting the trial.
 
 The provider is never called while a database transaction holds row locks.
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import structlog
 from sqlalchemy.orm import Session
 
+from app import audit
 from app.auth.sessions import CurrentUser
 from app.domain import order_state, payment_state
 from app.domain.lines import DiscountResult, TaxResult
@@ -139,6 +145,12 @@ def create_checkout(
         now=now,
     )
     if isinstance(begun, idempotency.Replay):
+        number = begun.body.get("order_number")
+        replayed = orders_repo.find_for_user(session, str(number), user.id) if number else None
+        if replayed is not None and replayed.status == "canceled" and begun.body.get("client_secret"):
+            # Its intent was canceled, or its free trial expired: the stored client_secret
+            # could never be confirmed.
+            raise Conflict("order_canceled", "This order was canceled: start a new checkout")
         return CheckoutResult(begun.status_code, _with_mode(begun.body), replayed=True)
 
     try:
@@ -359,3 +371,36 @@ def order_detail(session: Session, user_id: int, number: str) -> OrderDetail:
             keys.setdefault(k.order_item_id, []).append(k.key)
     pending = deliver and any(i.delivers_license_key and len(keys.get(i.id, [])) < i.quantity for i in items)
     return OrderDetail(order, items, payments_repo.for_order(session, order.id), keys, deliver, pending)
+
+
+# --- abandoned free-trial checkouts -----------------------------------------------------------
+
+SETUP_EXPIRES_AFTER = timedelta(hours=24)
+EXPIRE_BATCH = 100
+
+
+def expire_abandoned_setups(session: Session, *, now: datetime) -> int:
+    """Cancel pending $0 trial orders whose card was never collected (the `checkout_expire_setups`
+    job). Each order is locked and re-checked, so a setup_intent.succeeded webhook racing this
+    either pays it first (and it is skipped) or finds it canceled (and flags it). Commits."""
+    canceled = 0
+    for order_id in orders_repo.abandoned_setup_orders(session, before=now - SETUP_EXPIRES_AFTER, limit=EXPIRE_BATCH):
+        order = orders_repo.lock(session, order_id)
+        if order is None or order.status != "pending" or order.total_cents != 0:
+            session.commit()
+            continue
+        new_status = order_state.next_status("pending", "cancel")
+        orders_repo.set_status(session, order.id, new_status, paid_at=None, now=now)
+        audit.record(
+            session,
+            action=f"order.{new_status}",
+            entity_type="order",
+            entity_id=order.id,
+            before={"status": "pending"},
+            after={"status": new_status, "reason": "setup_abandoned", "setup_intent_key": setup_intent_key(order.id)},
+        )
+        session.commit()
+        log.info("checkout.setup_expired", order_id=order.id)
+        canceled += 1
+    session.commit()
+    return canceled

@@ -295,3 +295,22 @@ def contact(session: Session, user_id: int) -> Contact:
         {"id": user_id},
     ).one()
     return Contact(row.email, row.name, row.stripe_customer_id)
+
+
+def abandoned_setup_orders(session: Session, *, before: datetime, limit: int) -> list[int]:
+    """Pending $0 checkout orders (free trials waiting for their SetupIntent) created before
+    `before`, with no payment: the card was never collected."""
+    rows = session.execute(
+        text(
+            """
+            SELECT o.id FROM orders o
+             WHERE o.status = 'pending' AND o.kind = 'checkout' AND o.total_cents = 0
+               AND o.created_at < :before
+               AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id)
+             ORDER BY o.created_at, o.id
+             LIMIT :limit
+            """
+        ),
+        {"before": before, "limit": limit},
+    ).scalars()
+    return [int(r) for r in rows]

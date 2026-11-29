@@ -224,6 +224,48 @@ def make_default_if_none(session: Session, *, user_id: int, payment_method_id: i
     )
 
 
+@dataclass(frozen=True)
+class SavedCard:
+    id: int
+    user_id: int
+    is_default: bool
+    detached: bool
+
+
+def find_payment_method(session: Session, provider_payment_method_id: str) -> SavedCard | None:
+    row = session.execute(
+        text(
+            "SELECT id, user_id, is_default, detached_at IS NOT NULL AS detached FROM payment_methods"
+            " WHERE provider_payment_method_id = :pm"
+        ),
+        {"pm": provider_payment_method_id},
+    ).one_or_none()
+    return SavedCard(int(row.id), int(row.user_id), bool(row.is_default), bool(row.detached)) if row else None
+
+
+def make_default(session: Session, *, user_id: int, payment_method_id: int) -> bool:
+    """Make this live card the user's default, replacing any other. Two statements (clear, then
+    set) because the one-default index is checked row by row. A concurrent default for the same
+    user surfaces as an IntegrityError on the second; the caller retries in a savepoint."""
+    session.execute(
+        text(
+            "UPDATE payment_methods SET is_default = false"
+            " WHERE user_id = :uid AND is_default AND id <> :id AND detached_at IS NULL"
+        ),
+        {"uid": user_id, "id": payment_method_id},
+    )
+    return (
+        execute_count(
+            session,
+            text(
+                "UPDATE payment_methods SET is_default = true WHERE id = :id AND user_id = :uid AND detached_at IS NULL"
+            ),
+            {"id": payment_method_id, "uid": user_id},
+        )
+        == 1
+    )
+
+
 # --- webhook inbox (webhook_events) ------------------------------------------------------
 # Provider events live with payments: there is no separate repository for them in this track.
 
