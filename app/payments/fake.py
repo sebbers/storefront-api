@@ -3,6 +3,9 @@
 - The same idempotency key returns the same object instead of charging again.
 - Payment method ids decide outcomes: "pm_card_visa" succeeds, "pm_card_declined" fails with
   card_declined, "pm_card_authentication_required" needs 3DS (requires_action).
+- Intents remember their status: `get_payment_intent` reads it, `cancel_payment_intent` cancels
+  one that isn't final, and `set_intent_status` lets a test (or the dev endpoints) play the
+  customer completing 3D Secure or a bank settling a debit.
 - Webhooks are signed like Stripe's (`t=<ts>,v1=<hmac>`), and `signed_event()` builds one,
   with the event's `created` Unix time like Stripe's, so out-of-order handling (C8) works in
   dev too.
@@ -13,12 +16,13 @@ import hmac
 import itertools
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from app.payments.provider import (
     CardDetails,
     ChargeResult,
+    IntentStatus,
     InvalidSignature,
     PaymentIntent,
     ProviderError,
@@ -44,6 +48,10 @@ class FakeProvider:
     _ids: "itertools.count[int]" = field(default_factory=lambda: itertools.count(1))
     _refunded: dict[str, int] = field(default_factory=dict)
     _amounts: dict[str, int] = field(default_factory=dict)
+    _intents: dict[str, PaymentIntent] = field(default_factory=dict)
+    _setup_intents: dict[str, str] = field(default_factory=dict)  # id -> status
+    # Which customer a card is attached to (CardDetails.customer_id); unknown cards: None.
+    payment_method_customers: dict[str, str] = field(default_factory=dict)
     fail_next: ProviderError | None = None  # raise this on the next money-moving call
 
     def _id(self, prefix: str) -> str:
@@ -80,7 +88,9 @@ class FakeProvider:
         def make() -> PaymentIntent:
             pid = self._id("pi")
             self._amounts[pid] = amount_cents
-            return PaymentIntent(pid, f"{pid}_secret", "requires_payment_method", amount_cents)
+            intent = PaymentIntent(pid, f"{pid}_secret", "requires_payment_method", amount_cents, dict(metadata))
+            self._intents[pid] = intent
+            return intent
 
         result: PaymentIntent = self._once("payment_intent", idempotency_key, make)
         return result
@@ -95,23 +105,73 @@ class FakeProvider:
         idempotency_key: str,
         metadata: dict[str, str],
     ) -> ChargeResult:
-        self.calls.append(("charge_off_session", {"amount_cents": amount_cents, "pm": payment_method_id}))
+        self.calls.append(
+            (
+                "charge_off_session",
+                {"amount_cents": amount_cents, "pm": payment_method_id, "idempotency_key": idempotency_key},
+            )
+        )
 
         def make() -> ChargeResult:
             pid = self._id("pi")
             self._amounts[pid] = amount_cents
+            secret = f"{pid}_secret"
+            meta = dict(metadata)
             if payment_method_id == "pm_card_declined":
+                self._intents[pid] = PaymentIntent(pid, secret, "requires_payment_method", amount_cents, meta)
                 return ChargeResult(pid, "failed", "card_declined", "Your card was declined.")
             if payment_method_id == "pm_card_authentication_required":
-                return ChargeResult(pid, "requires_action", "authentication_required", "3D Secure required.")
+                self._intents[pid] = PaymentIntent(pid, secret, "requires_action", amount_cents, meta)
+                return ChargeResult(
+                    pid, "requires_action", "authentication_required", "3D Secure required.", client_secret=secret
+                )
+            self._intents[pid] = PaymentIntent(pid, secret, "succeeded", amount_cents, meta)
             return ChargeResult(pid, "succeeded")
 
         result: ChargeResult = self._once("charge", idempotency_key, make)
         return result
 
-    def refund(self, *, payment_id: str, amount_cents: int, idempotency_key: str) -> RefundResult:
+    def get_payment_intent(self, payment_intent_id: str) -> PaymentIntent:
+        self.calls.append(("get_payment_intent", {"id": payment_intent_id}))
+        intent = self._intents.get(payment_intent_id)
+        if intent is None:
+            raise ProviderError("resource_missing", f"No such payment_intent: {payment_intent_id}")
+        return intent
+
+    def cancel_payment_intent(self, payment_intent_id: str) -> PaymentIntent:
+        self.calls.append(("cancel_payment_intent", {"id": payment_intent_id}))
+        intent = self.get_payment_intent(payment_intent_id)
+        if intent.status in ("succeeded", "processing"):
+            raise ProviderError(
+                "payment_intent_unexpected_state",
+                f"This PaymentIntent's status is {intent.status}: it can't be canceled",
+            )
+        return self.set_intent_status(payment_intent_id, "canceled")
+
+    def set_intent_status(self, payment_intent_id: str, status: IntentStatus) -> PaymentIntent:
+        """Test/dev hook: what the provider would do on its own (3DS completed, debit settled)."""
+        intent = replace(self._intents[payment_intent_id], status=status)
+        self._intents[payment_intent_id] = intent
+        return intent
+
+    def refund(
+        self,
+        *,
+        payment_id: str,
+        amount_cents: int,
+        idempotency_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> RefundResult:
         self.calls.append(
-            ("refund", {"payment_id": payment_id, "amount_cents": amount_cents, "idempotency_key": idempotency_key})
+            (
+                "refund",
+                {
+                    "payment_id": payment_id,
+                    "amount_cents": amount_cents,
+                    "idempotency_key": idempotency_key,
+                    "metadata": metadata,
+                },
+            )
         )
 
         def make() -> RefundResult:
@@ -125,20 +185,46 @@ class FakeProvider:
         result: RefundResult = self._once("refund", idempotency_key, make)
         return result
 
-    def create_setup_intent(self, *, customer_id: str, idempotency_key: str) -> SetupIntent:
-        self.calls.append(("create_setup_intent", {"customer_id": customer_id, "idempotency_key": idempotency_key}))
+    def create_setup_intent(
+        self, *, customer_id: str, idempotency_key: str, metadata: dict[str, str] | None = None
+    ) -> SetupIntent:
+        self.calls.append(
+            (
+                "create_setup_intent",
+                {"customer_id": customer_id, "idempotency_key": idempotency_key, "metadata": metadata},
+            )
+        )
 
         def make() -> SetupIntent:
             sid = self._id("seti")
+            self._setup_intents[sid] = "requires_payment_method"
             return SetupIntent(sid, f"{sid}_secret")
 
         result: SetupIntent = self._once("setup_intent", idempotency_key, make)
         return result
 
+    def cancel_setup_intent(self, setup_intent_id: str) -> None:
+        self.calls.append(("cancel_setup_intent", {"id": setup_intent_id}))
+        status = self._setup_intents.get(setup_intent_id)
+        if status is None:
+            raise ProviderError("resource_missing", f"No such setup_intent: {setup_intent_id}")
+        if status == "succeeded":
+            raise ProviderError("setup_intent_unexpected_state", "This SetupIntent has already succeeded")
+        self._setup_intents[setup_intent_id] = "canceled"
+
+    def setup_intent_status(self, setup_intent_id: str) -> str | None:
+        return self._setup_intents.get(setup_intent_id)
+
+    def set_setup_intent_status(self, setup_intent_id: str, status: str) -> None:
+        """Test/dev hook: the customer confirmed (or abandoned) the SetupIntent."""
+        self._setup_intents[setup_intent_id] = status
+
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
         self.calls.append(("get_payment_method", {"pm": payment_method_id}))
         brand, last4 = CARDS.get(payment_method_id, ("visa", "4242"))
-        return CardDetails(payment_method_id, brand, last4, 12, 2030)
+        return CardDetails(
+            payment_method_id, brand, last4, 12, 2030, customer_id=self.payment_method_customers.get(payment_method_id)
+        )
 
     def detach_payment_method(self, payment_method_id: str) -> None:
         self.calls.append(("detach_payment_method", {"pm": payment_method_id}))

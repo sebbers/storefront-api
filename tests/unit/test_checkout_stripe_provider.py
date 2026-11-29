@@ -288,3 +288,87 @@ def test_webhook_without_configured_secret(http: RecordingHTTP) -> None:
     p = StripeProvider("sk", "", client=stripe.StripeClient("sk", http_client=http))
     with pytest.raises(InvalidSignature):
         p.parse_webhook(EVENT, sign(EVENT))
+
+
+# --- protocol additions: read and cancel intents, 3DS client secrets, metadata, customers ------
+
+
+def test_get_payment_intent(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("GET", "/v1/payment_intents/pi_9", intent("pi_9", "requires_action", 700, metadata={"order_id": "4"}))
+    got = provider.get_payment_intent("pi_9")
+    assert (got.id, got.status, got.amount_cents, got.client_secret) == ("pi_9", "requires_action", 700, "pi_9_secret")
+    assert got.metadata == {"order_id": "4"}
+
+
+def test_get_payment_intent_missing_becomes_provider_error(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond(
+        "GET",
+        "/v1/payment_intents/pi_x",
+        {"error": {"type": "invalid_request_error", "code": "resource_missing", "message": "No such intent"}},
+        404,
+    )
+    with pytest.raises(ProviderError) as exc:
+        provider.get_payment_intent("pi_x")
+    assert exc.value.code == "resource_missing"
+
+
+def test_cancel_payment_intent(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/payment_intents/pi_9/cancel", intent("pi_9", "canceled"))
+    assert provider.cancel_payment_intent("pi_9").status == "canceled"
+    assert http.last["path"] == "/v1/payment_intents/pi_9/cancel"
+
+
+def test_off_session_requires_action_keeps_the_client_secret(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/payment_intents", card_error("authentication_required", "requires_action"), 402)
+    result = provider.charge_off_session(
+        amount_cents=900,
+        currency="USD",
+        customer_id="cus_1",
+        payment_method_id="pm_1",
+        idempotency_key="k",
+        metadata={},
+    )
+    assert result.status == "requires_action" and result.client_secret == "pi_off_secret"
+
+
+def test_off_session_requires_action_without_error_keeps_the_client_secret(
+    provider: StripeProvider, http: RecordingHTTP
+) -> None:
+    http.respond("POST", "/v1/payment_intents", intent("pi_3ds", "requires_action", 900))
+    result = provider.charge_off_session(
+        amount_cents=900,
+        currency="USD",
+        customer_id="cus_1",
+        payment_method_id="pm_1",
+        idempotency_key="k",
+        metadata={},
+    )
+    assert (result.status, result.client_secret) == ("requires_action", "pi_3ds_secret")
+
+
+def test_refund_with_explicit_metadata(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/refunds", {"id": "re_2", "object": "refund", "status": "succeeded"})
+    provider.refund(payment_id="pi_1", amount_cents=100, idempotency_key="refund:8", metadata={"refund_id": "8"})
+    params = http.last["params"]
+    assert params["metadata[refund_id]"] == "8" and params["metadata[idempotency_key]"] == "refund:8"
+
+
+def test_setup_intent_with_explicit_metadata_and_cancel(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/setup_intents", {"id": "seti_3", "object": "setup_intent", "client_secret": "s"})
+    provider.create_setup_intent(customer_id="cus_1", idempotency_key="order:5:seti", metadata={"order_id": "5"})
+    assert http.last["params"]["metadata[order_id]"] == "5"
+    http.respond("POST", "/v1/setup_intents/seti_3/cancel", {"id": "seti_3", "object": "setup_intent"})
+    provider.cancel_setup_intent("seti_3")
+    assert http.last["path"] == "/v1/setup_intents/seti_3/cancel"
+
+
+def test_payment_method_customer(provider: StripeProvider, http: RecordingHTTP) -> None:
+    card = {"brand": "visa", "last4": "4242", "exp_month": 12, "exp_year": 2030}
+    http.respond(
+        "GET", "/v1/payment_methods/pm_2", {"id": "pm_2", "object": "payment_method", "card": card, "customer": "cus_7"}
+    )
+    assert provider.get_payment_method("pm_2").customer_id == "cus_7"
+    http.respond(
+        "GET", "/v1/payment_methods/pm_3", {"id": "pm_3", "object": "payment_method", "card": card, "customer": None}
+    )
+    assert provider.get_payment_method("pm_3").customer_id is None

@@ -50,3 +50,64 @@ def test_setup_intent_is_idempotent() -> None:
     a = fake.create_setup_intent(customer_id="cus", idempotency_key="order:1:seti")
     assert fake.create_setup_intent(customer_id="cus", idempotency_key="order:1:seti") == a
     assert a.client_secret == f"{a.id}_secret" and fake.count("setup_intent") == 1
+
+
+def test_off_session_intents_can_be_read_and_canceled() -> None:
+    fake = FakeProvider()
+    ok = fake.charge_off_session(
+        amount_cents=900,
+        currency="USD",
+        customer_id="c",
+        payment_method_id="pm_card_visa",
+        idempotency_key="a",
+        metadata={"order_id": "1"},
+    )
+    assert fake.get_payment_intent(ok.id).status == "succeeded"
+    assert fake.get_payment_intent(ok.id).metadata == {"order_id": "1"}
+    with pytest.raises(ProviderError):
+        fake.cancel_payment_intent(ok.id)  # money moved: can't be canceled
+
+    action = fake.charge_off_session(
+        amount_cents=900,
+        currency="USD",
+        customer_id="c",
+        payment_method_id="pm_card_authentication_required",
+        idempotency_key="b",
+        metadata={},
+    )
+    assert action.status == "requires_action" and action.client_secret == f"{action.id}_secret"
+    assert fake.cancel_payment_intent(action.id).status == "canceled"
+    assert fake.get_payment_intent(action.id).status == "canceled"
+
+    with pytest.raises(ProviderError):
+        fake.get_payment_intent("pi_unknown")
+
+
+def test_set_intent_status_plays_the_customer_completing_3ds() -> None:
+    fake = FakeProvider()
+    action = fake.charge_off_session(
+        amount_cents=900,
+        currency="USD",
+        customer_id="c",
+        payment_method_id="pm_card_authentication_required",
+        idempotency_key="b",
+        metadata={},
+    )
+    fake.set_intent_status(action.id, "succeeded")
+    assert fake.get_payment_intent(action.id).status == "succeeded"
+
+
+def test_setup_intent_cancel_and_payment_method_customer() -> None:
+    fake = FakeProvider()
+    setup = fake.create_setup_intent(customer_id="c", idempotency_key="s", metadata={"order_id": "3"})
+    assert fake.calls[-1][1]["metadata"] == {"order_id": "3"}
+    fake.cancel_setup_intent(setup.id)
+    assert fake.setup_intent_status(setup.id) == "canceled"
+    done = fake.create_setup_intent(customer_id="c", idempotency_key="t")
+    fake.set_setup_intent_status(done.id, "succeeded")
+    with pytest.raises(ProviderError):
+        fake.cancel_setup_intent(done.id)
+
+    assert fake.get_payment_method("pm_card_visa").customer_id is None
+    fake.payment_method_customers["pm_card_visa"] = "cus_other"
+    assert fake.get_payment_method("pm_card_visa").customer_id == "cus_other"

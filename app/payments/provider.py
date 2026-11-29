@@ -18,12 +18,16 @@ class ProviderError(Exception):
         self.message = message
 
 
+IntentStatus = Literal["requires_payment_method", "requires_action", "processing", "succeeded", "canceled"]
+
+
 @dataclass(frozen=True)
 class PaymentIntent:
     id: str
     client_secret: str
-    status: Literal["requires_payment_method", "requires_action", "processing", "succeeded", "canceled"]
+    status: IntentStatus
     amount_cents: int
+    metadata: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,9 @@ class ChargeResult:
     status: Literal["succeeded", "failed", "requires_action", "processing"]
     failure_code: str | None = None
     failure_message: str | None = None
+    # Set when status is requires_action: the frontend confirms the intent with it
+    # (stripe.confirmCardPayment) and the payment_intent.succeeded webhook completes it.
+    client_secret: str | None = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +60,9 @@ class CardDetails:
     last4: str
     exp_month: int
     exp_year: int
+    # The provider customer the card is attached to (None: not attached to any). A card can
+    # only be charged off-session for the customer it is attached to.
+    customer_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,9 +100,32 @@ class PaymentProvider(Protocol):
         metadata: dict[str, str],
     ) -> ChargeResult: ...
 
-    def refund(self, *, payment_id: str, amount_cents: int, idempotency_key: str) -> RefundResult: ...
+    def get_payment_intent(self, payment_intent_id: str) -> PaymentIntent:
+        """The intent's current status, straight from the provider (not from webhooks)."""
+        ...
 
-    def create_setup_intent(self, *, customer_id: str, idempotency_key: str) -> SetupIntent: ...
+    def cancel_payment_intent(self, payment_intent_id: str) -> PaymentIntent:
+        """Cancel an intent nobody will complete (an abandoned 3D Secure step), so it can't be
+        paid later on top of a newer attempt. ProviderError if it can't be canceled any more
+        (it succeeded meanwhile): the caller re-reads it."""
+        ...
+
+    def refund(
+        self,
+        *,
+        payment_id: str,
+        amount_cents: int,
+        idempotency_key: str,
+        metadata: dict[str, str] | None = None,
+    ) -> RefundResult: ...
+
+    def create_setup_intent(
+        self, *, customer_id: str, idempotency_key: str, metadata: dict[str, str] | None = None
+    ) -> SetupIntent: ...
+
+    def cancel_setup_intent(self, setup_intent_id: str) -> None:
+        """Cancel a SetupIntent that will never be confirmed (an abandoned free-trial checkout)."""
+        ...
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails: ...
 
