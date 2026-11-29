@@ -21,10 +21,22 @@ Revenue counters are an operational signal ("did paid orders stop?"), not accoun
 ledger and the admin metrics are the source of truth for money. Prometheus samples are floats;
 integer cents are exact in them up to 2**53.
 
-/metrics exposes business totals, so it must not be routed to the public internet: scrape it
-on the private network (Fly's internal address) or put it behind the proxy's auth.
+Where it is served. /metrics exposes business totals (revenue, refunds), so it never shares a
+listener with the public API in production:
+
+- ENV=prod: `prometheus_client`'s own HTTP server on INTERNAL_PORT (9091), started once per
+  process by the API and by the worker (whose job handlers are where most orders become
+  paid). Only the ports a Fly service declares are reachable from the internet; this one is
+  reachable on the private network (6PN), which is where Fly's `[metrics]` scraper
+  (`port = 9091, path = "/metrics"`) and any self-hosted Prometheus read it. The public app
+  has no /metrics route at all, so `curl https://api.../metrics` is a 404.
+- Elsewhere (dev, test): GET /metrics on the app, for local Prometheus and the tests.
+
+In both cases the route is left out of the OpenAPI document: it is an ops endpoint, not part
+of the contract the frontend is generated from.
 """
 
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import AbstractContextManager
@@ -33,7 +45,14 @@ from typing import Any
 import structlog
 from fastapi import FastAPI, Request, Response
 from opentelemetry.instrumentation.utils import suppress_instrumentation
-from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Histogram, generate_latest
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+    start_http_server,
+)
 from prometheus_client.core import GaugeMetricFamily
 from prometheus_client.registry import Collector
 from sqlalchemy import text
@@ -242,17 +261,36 @@ def render(registry: CollectorRegistry = REGISTRY) -> bytes:
     return generate_latest(registry)
 
 
-def install(app: FastAPI) -> None:
-    """Count every request and serve GET /metrics in the Prometheus text format."""
-    app.middleware("http")(metrics_middleware)
+# Private-network scrape port in production. (A setting would be nicer; config.py belongs to
+# the integrator, so it is a constant until then.)
+INTERNAL_PORT = 9091
+INTERNAL_ADDR = "::"  # all interfaces, IPv6 included: Fly's private network is IPv6
 
-    @app.get(
-        "/metrics",
-        tags=["ops"],
-        operation_id="getMetrics",
-        response_class=Response,
-        responses={200: {"content": {CONTENT_TYPE_LATEST: {}}, "description": "Prometheus text exposition format"}},
-    )
+_internal_lock = threading.Lock()
+_internal_started = False
+
+
+def serve_internal(port: int = INTERNAL_PORT, addr: str = INTERNAL_ADDR) -> bool:
+    """Serve REGISTRY on a separate listener (prometheus_client's threaded HTTP server). Once
+    per process: create_app may run more than once. Returns True if this call started it."""
+    global _internal_started
+    with _internal_lock:
+        if _internal_started:
+            return False
+        start_http_server(port, addr=addr, registry=REGISTRY)
+        _internal_started = True
+    log.info("metrics.internal_listener", port=port, addr=addr)
+    return True
+
+
+def install(app: FastAPI, *, env: str) -> None:
+    """Count every request; expose the registry (see the module docstring for where)."""
+    app.middleware("http")(metrics_middleware)
+    if env == "prod":
+        serve_internal()
+        return
+
+    @app.get("/metrics", tags=["ops"], operation_id="getMetrics", response_class=Response, include_in_schema=False)
     def metrics() -> Response:
-        """Prometheus scrape endpoint. Internal: route it only on the private network."""
+        """Prometheus scrape endpoint (dev and test only; production serves it privately)."""
         return Response(render(), media_type=CONTENT_TYPE_LATEST)

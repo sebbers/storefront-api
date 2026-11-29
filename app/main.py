@@ -39,8 +39,9 @@ def create_app() -> FastAPI:
     if settings.metrics_enabled:
         from app import prometheus
 
-        # Added last, so it is the outermost middleware and times everything inside it.
-        prometheus.install(app)
+        # Added last, so it is the outermost middleware and times everything inside it. In prod
+        # /metrics is on a private listener, not this app (see app/prometheus.py).
+        prometheus.install(app, env=settings.env)
     install_error_handlers(app)
 
     @app.get("/healthz", tags=["ops"])

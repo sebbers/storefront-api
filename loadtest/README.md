@@ -51,7 +51,7 @@ All three also require `http_req_failed < 1%` and `checks > 99%`.
    customers exist, default 100000), `PASSWORD`, `FAKE_WEBHOOK_SECRET` (must match the API's).
    Scale with k6's own flags, e.g. `k6 run --vus 200 --duration 5m loadtest/browse.js`.
 
-While a test runs, `GET /metrics` shows request latency by route template and the job queue
+While a test runs, `GET /metrics` (on the API in dev; on the private port 9091 in prod) shows request latency by route template and the job queue
 lag (`storefront_jobs_oldest_queued_age_seconds`): the checkout scenario's time-to-paid is
 mostly that lag, so it tells you when one worker is no longer enough.
 

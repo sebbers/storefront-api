@@ -15,7 +15,7 @@ import structlog
 
 from app import observability
 from app.clock import Clock, SystemClock
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db import get_engine, new_session
 from app.jobs import queue
 from app.jobs.registry import get_handler, periodic_jobs
@@ -68,10 +68,23 @@ def run_one(worker_id: str, clock: Clock, *, lease_seconds: int = 60) -> bool:
         return True
 
 
+def serve_metrics(settings: Settings) -> bool:
+    """In prod, the worker's counters on the private metrics port too: most orders become paid
+    in webhook jobs, so this is where the business counters move. (Dev runs the API and the
+    worker on one machine, where they would fight over the port; there the API's /metrics is
+    enough.)"""
+    if not (settings.metrics_enabled and settings.env == "prod"):
+        return False
+    from app import prometheus
+
+    return prometheus.serve_internal()
+
+
 def main() -> None:
     settings = get_settings()
     configure_logging(settings.log_level, json=settings.log_json)
     tracing = observability.setup_tracing(settings, service_name="storefront-worker", engine=get_engine())
+    serve_metrics(settings)
     load_handlers()
     worker_id = f"{socket.gethostname()}:{os.getpid()}"
     clock = SystemClock()
