@@ -66,6 +66,9 @@ def create_app() -> FastAPI:
     from app.plugins import load_handlers
 
     register_routers(app)
+    from app.graphql.router import router as graphql_router
+
+    app.include_router(graphql_router)
     load_handlers()
     return app
 
