@@ -5,7 +5,9 @@ from alembic.script import ScriptDirectory
 from fastapi import FastAPI, Response
 from sqlalchemy import text
 
+from app import observability
 from app.config import get_settings
+from app.db import get_engine
 from app.deps import DB
 from app.errors import install_error_handlers
 from app.log import configure_logging
@@ -23,8 +25,15 @@ def migrations_head() -> str | None:
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level, json=settings.log_json)
+    # Before anything logs: tracing (when configured) adds trace_id/span_id to log lines.
+    tracing = observability.setup_tracing(settings, service_name="storefront-api", engine=get_engine())
 
-    app = FastAPI(title="Storefront API", version="0.1.0", openapi_url="/api/v1/openapi.json")
+    app = FastAPI(
+        title="Storefront API",
+        version="0.1.0",
+        openapi_url="/api/v1/openapi.json",
+        telemetry=observability.fastapi_telemetry(tracing),
+    )
     app.middleware("http")(csrf_middleware)
     app.middleware("http")(request_id_middleware)
     install_error_handlers(app)
