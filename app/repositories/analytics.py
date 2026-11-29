@@ -97,7 +97,6 @@ CHECKOUT_VISITOR_SQL = """
     SELECT visitor_id
       FROM events
      WHERE user_id = :uid
-       AND user_id IS NOT NULL
        AND occurred_at >= :since
        AND occurred_at <= :paid_at
        AND name = 'checkout_started'
@@ -114,9 +113,10 @@ def checkout_visitor_for_user(session: Session, *, user_id: int, paid_at: dateti
     This runs inside the transaction that marks the order paid, so it must stay cheap at a
     million events. events_user_idx (user_id, occurred_at) WHERE user_id IS NOT NULL (migration
     0009) narrows the scan to this one user's week of events, newest first, and the name filter
-    runs on those few rows. The old plan went through events_name_time_idx and read every
-    buyer's checkout_started rows for the week. `user_id IS NOT NULL` is spelled out so the
-    planner can match the partial index's predicate even with a generic plan."""
+    runs on those few rows. Postgres already picks that index for this query, with a custom or
+    a generic plan: the strict `=` on user_id implies the partial index's `user_id IS NOT
+    NULL`, so no extra predicate is needed. The statement is module-level so a test can
+    EXPLAIN it and catch a regression (a rewrite, or an index change, that loses the plan)."""
     return session.execute(
         text(CHECKOUT_VISITOR_SQL), {"uid": user_id, "since": paid_at - CHECKOUT_LOOKBACK, "paid_at": paid_at}
     ).scalar_one_or_none()

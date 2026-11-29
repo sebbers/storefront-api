@@ -200,9 +200,12 @@ def test_checkout_visitor_lookup_picks_newest_in_window_for_that_user(db: Sessio
     assert repo.checkout_visitor_for_user(db, user_id=uid, paid_at=NOW) == VID
 
 
-def test_checkout_visitor_lookup_uses_events_user_idx(db: Session) -> None:
-    """With many buyers' checkout_started rows in the week, the plan goes through the buyer's
-    own rows in events_user_idx rather than every checkout_started in events_name_time_idx."""
+def test_checkout_visitor_lookup_plan_stays_on_events_user_idx(db: Session) -> None:
+    """Regression guard on the plan, not proof of a change: Postgres already chose
+    events_user_idx for this lookup before stage 2 (the strict `=` on user_id implies the
+    partial index's predicate). With many buyers' checkout_started rows in the week, the plan
+    must keep reading just this buyer's rows, with a custom and with a generic plan (the
+    latter is what a prepared statement reused many times gets)."""
     uid = make_user(db)
     db.execute(
         text(
@@ -233,4 +236,7 @@ def test_checkout_visitor_lookup_uses_events_user_idx(db: Session) -> None:
         {"uid": uid, "since": NOW - repo.CHECKOUT_LOOKBACK, "paid_at": NOW},
     ).scalar_one()
     assert "events_user_idx" in json.dumps(plan)
+    generic_sql = repo.CHECKOUT_VISITOR_SQL.replace(":uid", "$1").replace(":since", "$2").replace(":paid_at", "$3")
+    generic = db.execute(text("EXPLAIN (GENERIC_PLAN, FORMAT JSON) " + generic_sql)).scalar_one()
+    assert "events_user_idx" in json.dumps(generic)
     assert repo.checkout_visitor_for_user(db, user_id=uid, paid_at=NOW) == "bulk-visitor-0000000001"
