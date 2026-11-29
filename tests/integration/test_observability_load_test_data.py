@@ -4,7 +4,7 @@ performance doc relies on, and the refusal to touch a database that already has 
 (Named test_observability_* because the platform track's test paths are observability,
 prometheus and graphql; this is the performance part of that track.)"""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -147,3 +147,69 @@ def test_main_reports_refusal_with_exit_code(db: Session, monkeypatch: pytest.Mo
 
     monkeypatch.setattr(ltd, "generate", refuse)
     assert ltd.main(["--scale", "0.001"]) == 2
+
+
+def test_order_paid_events_are_a_uniform_sample_over_time(empty_orders: Session) -> None:
+    """Regression: the generator kept the *oldest* paid orders, so recent analytics windows had
+    almost no conversions. The sample must follow the paid orders' own spread over time."""
+    db = empty_orders
+    counts = ltd.generate(db.connection(), scale=SCALE, now=NOW, ledger=False)
+    assert counts["events.order_paid"] == ltd.Plan.at(SCALE).events // 5
+    params = {"cut": NOW - timedelta(days=365)}
+    paid_recent = db.execute(
+        text("SELECT avg((paid_at >= :cut)::int)::float8 FROM orders WHERE paid_at IS NOT NULL"), params
+    ).scalar_one()
+    events_recent = db.execute(
+        text("SELECT avg((occurred_at >= :cut)::int)::float8 FROM events WHERE name = 'order_paid'"), params
+    ).scalar_one()
+    assert paid_recent > 0.6  # volume grows toward now
+    assert abs(events_recent - paid_recent) < 0.08, (events_recent, paid_recent)
+    # And the last 30 days, the dashboard's default range, has conversions too.
+    last_month = scalar_at(
+        db, "SELECT count(*) FROM events WHERE name = 'order_paid' AND occurred_at >= :t", NOW - timedelta(days=30)
+    )
+    assert last_month > 0
+    # Each sampled event points at a distinct paid order, at the moment it was paid.
+    assert (
+        scalar(
+            db,
+            """SELECT count(*) FROM events e JOIN orders o ON o.id = (e.properties->>'order_id')::bigint
+                WHERE e.name = 'order_paid' AND e.occurred_at = o.paid_at""",
+        )
+        == counts["events.order_paid"]
+    )
+
+
+def test_canceled_subscriptions_end_in_the_past_over_their_lifetime(empty_orders: Session) -> None:
+    """Regression: cancellations were start + 3 days, with start in the last 28 days, so some
+    ended in the future and all of them were squeezed into the last month."""
+    db = empty_orders
+    ltd.generate(db.connection(), scale=0.01, now=NOW, ledger=False)  # 200 subscriptions
+    rows = db.execute(
+        text(
+            """SELECT canceled_at, ended_at, created_at, current_period_start, current_period_end
+                 FROM subscriptions WHERE status = 'canceled'"""
+        )
+    ).all()
+    assert len(rows) >= 20
+    for r in rows:
+        assert r.canceled_at == r.ended_at
+        assert r.created_at <= r.ended_at <= NOW
+        assert r.created_at <= r.current_period_start <= r.ended_at < r.current_period_end
+    assert min(r.ended_at for r in rows) < NOW - timedelta(days=90)
+    # Live subscriptions never carry an end.
+    assert scalar(db, "SELECT count(*) FROM subscriptions WHERE status <> 'canceled' AND ended_at IS NOT NULL") == 0
+    # The status transition sits at the moment the subscription ended, never in the future.
+    bad = scalar_at(
+        db,
+        """SELECT count(*) FROM subscriptions s JOIN subscription_events e ON e.subscription_id = s.id
+            WHERE s.status = 'canceled' AND e.to_status = 'canceled'
+              AND (e.created_at <> s.ended_at OR e.created_at > :t)""",
+        NOW,
+    )
+    assert bad == 0
+    assert scalar_at(db, "SELECT count(*) FROM subscription_events WHERE created_at > :t", NOW) == 0
+
+
+def scalar_at(db: Session, sql: str, t: datetime) -> int:
+    return int(db.execute(text(sql), {"t": t}).scalar_one())

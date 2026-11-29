@@ -10,7 +10,9 @@ At --scale 1:
     1,000,000 orders over two years    ~1.4M items, one payment each (failed ones too)
     ~3% refunded                       2% in full, 1% partially
     20,000 subscriptions               monthly and yearly; active, past_due, trialing, canceled
-    2,000,000 analytics events         page views, carts, checkouts, one order_paid per paid order
+                                       (cancellations spread over each one's lifetime, none in the future)
+    2,000,000 analytics events         page views, carts, checkouts; a fifth are order_paid, for a
+                                       uniform random sample of paid orders (any date range has some)
     ~500,000 jobs                      mostly succeeded receipts, a few queued and dead
     ledger entries                     one balanced transaction per payment and refund
 
@@ -358,23 +360,38 @@ def generate(
                s.start + CASE pr.interval WHEN 'year' THEN interval '1 year' ELSE interval '1 month' END,
                extract(day FROM s.start AT TIME ZONE 'UTC')::int,
                s.status = 'active' AND s.r2 < 0.05,
-               CASE WHEN s.status = 'canceled' THEN s.start + interval '3 days' END,
-               CASE WHEN s.status = 'canceled' THEN s.start + interval '3 days' END,
-               s.created, s.start
+               s.ended, s.ended, s.created, coalesce(s.ended, s.start)
           FROM (
-                SELECT x.*, CASE WHEN x.r < 0.70 THEN 'active' WHEN x.r < 0.75 THEN 'past_due'
-                                 WHEN x.r < 0.80 THEN 'trialing' ELSE 'canceled' END AS status
+                -- A canceled subscription ended at some point of its lifetime (between creation
+                -- and now, never in the future), in the period that started up to 28 days
+                -- before that. Live ones are in a period that started in the last 28 days.
+                SELECT y.user_id, y.k, y.status, y.r2, y.created, y.ended,
+                       CASE WHEN y.status = 'canceled'
+                            THEN greatest(y.created, y.ended - make_interval(secs => (y.r4 * 28 * 86400)::int))
+                            ELSE CAST(:now AS timestamptz) - make_interval(secs => (y.r4 * 28 * 86400)::int)
+                       END AS start
                   FROM (
-                        -- One subscription per sampled customer, so "one live per customer and
-                        -- product" holds by construction. (random() for the outcome is drawn
-                        -- here, not next to ORDER BY random(): Postgres would sort by that same
-                        -- column and every customer sampled would be "active".)
-                        SELECT u.id AS user_id, u.k, random() AS r, random() AS r2,
-                               :now - make_interval(secs => (random() * 28 * 86400)::int) AS start,
-                               :now - make_interval(days => (30 + random() * 600)::int) AS created
-                          FROM (SELECT id, row_number() OVER (ORDER BY id) AS k
-                                  FROM lt_users ORDER BY random() LIMIT :subs) u
-                       ) x
+                        SELECT x.*, CASE WHEN x.status = 'canceled'
+                                         THEN x.created + (CAST(:now AS timestamptz) - x.created) * x.r3 END AS ended
+                          FROM (
+                                SELECT w.*,
+                                       CASE WHEN w.r < 0.70 THEN 'active' WHEN w.r < 0.75 THEN 'past_due'
+                                            WHEN w.r < 0.80 THEN 'trialing' ELSE 'canceled' END AS status
+                                  FROM (
+                                        -- One subscription per sampled customer, so "one live per
+                                        -- customer and product" holds by construction. (Every
+                                        -- random() is drawn here, not next to ORDER BY random():
+                                        -- Postgres would sort by that same column and every
+                                        -- customer sampled would be "active".)
+                                        SELECT u.id AS user_id, u.k, random() AS r, random() AS r2,
+                                               random() AS r3, random() AS r4,
+                                               CAST(:now AS timestamptz)
+                                                 - make_interval(days => (30 + random() * 600)::int) AS created
+                                          FROM (SELECT id, row_number() OVER (ORDER BY id) AS k
+                                                  FROM lt_users ORDER BY random() LIMIT :subs) u
+                                       ) w
+                               ) x
+                       ) y
                ) s
           JOIN lt_recurring pr ON pr.rn = s.k % :recurring_prices
         """,
@@ -386,7 +403,9 @@ def generate(
         SELECT s.id, NULL, CASE WHEN s.status = 'trialing' THEN 'trialing' ELSE 'active' END, 'started', s.created_at
           FROM subscriptions s JOIN lt_users u ON u.id = s.user_id
         UNION ALL
-        SELECT s.id, 'active', s.status, 'load_test', s.current_period_start
+        -- Canceled: the transition is the moment it ended. Past due: when the current period
+        -- (whose renewal failed) started.
+        SELECT s.id, 'active', s.status, 'load_test', coalesce(s.ended_at, s.current_period_start)
           FROM subscriptions s JOIN lt_users u ON u.id = s.user_id
          WHERE s.status IN ('past_due', 'canceled')
         """,
@@ -399,10 +418,20 @@ def generate(
         INSERT INTO events (visitor_id, user_id, name, properties, occurred_at)
         SELECT 'v-lt' || :run || '-' || u.rn, o.user_id, 'order_paid',
                jsonb_build_object('order_id', o.id, 'kind', 'checkout', 'total_cents', o.total_cents), o.paid_at
-          FROM orders o JOIN lt_users u ON u.id = o.user_id
-         WHERE o.number LIKE 'LT' || :run || '-%' AND o.paid_at IS NOT NULL
+          FROM (
+                -- A uniform random sample of paid orders, so every date range (the recent ones
+                -- the dashboard shows by default included) has conversions in proportion to
+                -- its orders. The draw is a column ordered by in this inner query; the outer
+                -- ORDER BY only lays the rows out in time order.
+                SELECT sample.id, sample.user_id, sample.total_cents, sample.paid_at
+                  FROM (SELECT x.id, x.user_id, x.total_cents, x.paid_at, random() AS draw
+                          FROM orders x
+                         WHERE x.number LIKE 'LT' || :run || '-%' AND x.paid_at IS NOT NULL) sample
+                 ORDER BY sample.draw
+                 LIMIT greatest(:events / 5, 1)
+               ) o
+          JOIN lt_users u ON u.id = o.user_id
          ORDER BY o.paid_at
-         LIMIT greatest(:events / 5, 1)
         """,
     )
     p["generic_events"] = max(plan.events - counts["events.order_paid"], 0)
