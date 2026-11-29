@@ -1,29 +1,69 @@
-"""Database access. HAND: you write this file (see docs/ROADMAP.md, Phase 0).
+"""Database access: one engine per process, sessions, and the transaction boundary helper.
 
-What it needs to provide:
-
-1. `engine`: one SQLAlchemy Engine for the process, built from `get_settings().database_url`.
-   Decide `pool_size`, `max_overflow` and `pool_pre_ping`, and be able to say why.
-
-2. `SessionLocal`: a `sessionmaker` bound to the engine. Look up `expire_on_commit` and decide
-   what you want; write one sentence about it in notes/.
-
-3. `transaction()`: a context manager used by every service:
-
-       with transaction() as session:
-           ...  # all reads and writes here are one Postgres transaction
-
-   - commits if the block finishes
-   - rolls back if the block raises, and re-raises the exception
-   - always returns the connection to the pool
-
-4. `get_session()`: a FastAPI dependency that yields a session for read-only routes.
-
-Then add `GET /readyz` in app/main.py: run `SELECT 1` and report whether migrations are at
-head. Return 503 if not.
-
-Questions to answer in notes/ when you're done:
-- What happens to an open transaction if the code inside `with` raises?
-- Two requests run at once. Do they share a session? A connection? Why does that matter?
-- What does psycopg do with a connection whose transaction was never committed?
+Services own their transaction boundaries. They receive a Session and call `commit()` exactly
+where the spec draws a boundary (for example: commit the pending order, then call Stripe).
+In tests the Session is bound to an outer transaction with `join_transaction_mode=
+"create_savepoint"`, so those commits only release savepoints and every test rolls back.
 """
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from functools import lru_cache
+
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import get_settings
+
+
+@lru_cache
+def get_engine() -> Engine:
+    # pool_pre_ping: a connection killed by Postgres or a network blip is replaced instead of
+    # failing the next request. pool_size + max_overflow caps connections per process.
+    return create_engine(
+        get_settings().database_url,
+        pool_size=5,
+        max_overflow=10,
+        pool_pre_ping=True,
+    )
+
+
+@lru_cache
+def get_sessionmaker() -> sessionmaker[Session]:
+    # expire_on_commit=False: objects stay readable after a commit (we return them as API
+    # responses after committing), at the cost of possibly stale attributes.
+    return sessionmaker(bind=get_engine(), expire_on_commit=False)
+
+
+def new_session() -> Session:
+    return get_sessionmaker()()
+
+
+@contextmanager
+def transaction(session: Session | None = None) -> Iterator[Session]:
+    """Run the block as one Postgres transaction: commit on success, roll back and re-raise on
+    error. With no session given, opens one and returns its connection to the pool after."""
+    owned = session is None
+    s = session or new_session()
+    try:
+        yield s
+        s.commit()
+    except BaseException:
+        s.rollback()
+        raise
+    finally:
+        if owned:
+            s.close()
+
+
+def get_session() -> Iterator[Session]:
+    """FastAPI dependency: one session per request. Anything not committed is rolled back."""
+    s = new_session()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def ping(session: Session) -> bool:
+    return bool(session.execute(text("SELECT 1")).scalar_one() == 1)

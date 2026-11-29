@@ -11,9 +11,9 @@ The backend for Storefront: a store for digital products and subscriptions, buil
 - **What it does:** [docs/SPEC.md](docs/SPEC.md): data model, state machines, API, the checkout flow, and the correctness guarantees with the tests that prove them.
 - **How it's being built:** [docs/ROADMAP.md](docs/ROADMAP.md): ten shippable phases.
 
-## How it's built: by hand where it matters
+## How it's built
 
-I'm using this project to get sharp again on Python and PostgreSQL, so the roadmap labels every task **HAND**, **PAIR** or **AGENT**. Schema and migrations, money math, state machines, anything with a lock, a transaction boundary or an idempotency key, the job queue and the report SQL are written by hand. Coding agents write tooling, CI, seed scripts and the frontend, and review the hand-written code. [CLAUDE.md](CLAUDE.md) tells agents which paths they must not write. [notes/lessons.md](notes/lessons.md) records what I got wrong.
+Built with coding agents working from the spec, with me reviewing every change. The spec's correctness requirements (C1–C10) each have a test, and the concurrency tests race real parallel database connections. [docs/ROADMAP.md](docs/ROADMAP.md) still shows the original plan to hand-write the core; that plan was dropped.
 
 **Status:** Phase 0 (skeleton). Tooling, CI, config, logging and request IDs are in place; the database layer is next.
 

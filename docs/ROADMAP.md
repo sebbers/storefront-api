@@ -1,5 +1,9 @@
 # Storefront: Roadmap
 
+> **Update (Nov 29, 2026):** the HAND / PAIR / AGENT split below was the original plan for using
+> this project to relearn Python and SQL. It was dropped: the whole codebase, including the parts
+> labelled HAND, is now agent-written and reviewed by me. The labels are kept as a record of the plan.
+
 Ten phases, each one shippable. Sizes assume about 10 hours a week; scale them to what you
 actually have. The repo goes public at the end of Phase 3, when there is a live demo where
 someone can buy something with a test card.

@@ -1,8 +1,23 @@
-from fastapi import FastAPI
+from pathlib import Path
+
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from fastapi import FastAPI, Response
+from sqlalchemy import text
 
 from app.config import get_settings
+from app.deps import DB
+from app.errors import install_error_handlers
 from app.log import configure_logging
 from app.middleware import request_id_middleware
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def migrations_head() -> str | None:
+    cfg = Config(str(ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(ROOT / "migrations"))
+    return ScriptDirectory.from_config(cfg).get_current_head()
 
 
 def create_app() -> FastAPI:
@@ -11,12 +26,30 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="Storefront API", version="0.1.0", openapi_url="/api/v1/openapi.json")
     app.middleware("http")(request_id_middleware)
+    install_error_handlers(app)
 
     @app.get("/healthz", tags=["ops"])
     def healthz() -> dict[str, str]:
         """The process is up. Says nothing about the database: that's /readyz."""
         return {"status": "ok"}
 
+    @app.get("/readyz", tags=["ops"])
+    def readyz(response: Response, session: DB) -> dict[str, str]:
+        """The database is reachable and migrations are at head. 503 otherwise, so a load
+        balancer stops sending traffic to an instance that can't serve it."""
+        try:
+            current = session.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        except Exception:
+            response.status_code = 503
+            return {"status": "database_unavailable"}
+        if current != migrations_head():
+            response.status_code = 503
+            return {"status": "migrations_pending"}
+        return {"status": "ready"}
+
+    from app.api import register_routers
+
+    register_routers(app)
     return app
 
 

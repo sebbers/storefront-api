@@ -1,0 +1,10 @@
+"""Shared FastAPI dependencies, as Annotated aliases so handlers stay short."""
+
+from typing import Annotated
+
+from fastapi import Depends
+from sqlalchemy.orm import Session
+
+from app.db import get_session
+
+DB = Annotated[Session, Depends(get_session)]

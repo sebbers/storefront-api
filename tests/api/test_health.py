@@ -15,3 +15,9 @@ def test_request_id_is_echoed(client: TestClient) -> None:
 def test_request_id_is_generated(client: TestClient) -> None:
     res = client.get("/healthz")
     assert len(res.headers["X-Request-Id"]) == 32
+
+
+def test_readyz_reports_ready_when_migrated(client: TestClient) -> None:
+    res = client.get("/readyz")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ready"}
