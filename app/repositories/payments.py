@@ -1,0 +1,191 @@
+"""Payments (one row per provider PaymentIntent) and the user's provider customer id. SQL only."""
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import Row, text
+from sqlalchemy.orm import Session
+
+
+@dataclass(frozen=True)
+class Payment:
+    id: int
+    order_id: int
+    provider: str
+    provider_payment_id: str
+    amount_cents: int
+    currency: str
+    status: str
+    failure_code: str | None
+    failure_message: str | None
+    created_at: datetime
+
+
+_COLUMNS = (
+    "id, order_id, provider, provider_payment_id, amount_cents, currency, status,"
+    " failure_code, failure_message, created_at"
+)
+
+
+def _payment(r: Row[Any]) -> Payment:
+    return Payment(
+        id=r.id,
+        order_id=r.order_id,
+        provider=r.provider,
+        provider_payment_id=r.provider_payment_id,
+        amount_cents=int(r.amount_cents),
+        currency=r.currency,
+        status=r.status,
+        failure_code=r.failure_code,
+        failure_message=r.failure_message,
+        created_at=r.created_at,
+    )
+
+
+def insert(
+    session: Session,
+    *,
+    order_id: int,
+    provider: str,
+    provider_payment_id: str,
+    amount_cents: int,
+    currency: str,
+    status: str,
+) -> Payment:
+    """Insert, or return the existing row for this intent: a retried checkout or a webhook that
+    got here first must not create a second payment for the same intent."""
+    session.execute(
+        text(
+            """
+            INSERT INTO payments (order_id, provider, provider_payment_id, amount_cents, currency, status)
+            VALUES (:order_id, :provider, :pid, :amount, :currency, :status)
+            ON CONFLICT (provider, provider_payment_id) DO NOTHING
+            """
+        ),
+        {
+            "order_id": order_id,
+            "provider": provider,
+            "pid": provider_payment_id,
+            "amount": amount_cents,
+            "currency": currency,
+            "status": status,
+        },
+    )
+    row = session.execute(
+        text(f"SELECT {_COLUMNS} FROM payments WHERE provider = :provider AND provider_payment_id = :pid"),
+        {"provider": provider, "pid": provider_payment_id},
+    ).one()
+    return _payment(row)
+
+
+def lock_by_provider_id(session: Session, provider: str, provider_payment_id: str) -> Payment | None:
+    row = session.execute(
+        text(f"SELECT {_COLUMNS} FROM payments WHERE provider = :provider AND provider_payment_id = :pid FOR UPDATE"),
+        {"provider": provider, "pid": provider_payment_id},
+    ).one_or_none()
+    return _payment(row) if row is not None else None
+
+
+def set_status(
+    session: Session,
+    payment_id: int,
+    status: str,
+    *,
+    now: datetime,
+    failure_code: str | None = None,
+    failure_message: str | None = None,
+) -> None:
+    session.execute(
+        text(
+            "UPDATE payments SET status = :status, failure_code = :code, failure_message = :msg,"
+            " updated_at = :now WHERE id = :id"
+        ),
+        {"status": status, "code": failure_code, "msg": failure_message, "now": now, "id": payment_id},
+    )
+
+
+def for_order(session: Session, order_id: int) -> list[Payment]:
+    rows = session.execute(
+        text(f"SELECT {_COLUMNS} FROM payments WHERE order_id = :id ORDER BY id"), {"id": order_id}
+    ).all()
+    return [_payment(r) for r in rows]
+
+
+def latest_for_order(session: Session, order_id: int) -> Payment | None:
+    row = session.execute(
+        text(f"SELECT {_COLUMNS} FROM payments WHERE order_id = :id ORDER BY id DESC LIMIT 1"), {"id": order_id}
+    ).one_or_none()
+    return _payment(row) if row is not None else None
+
+
+def set_customer_id(session: Session, user_id: int, customer_id: str) -> str:
+    """Store the provider customer id unless one is already set; returns the stored one."""
+    session.execute(
+        text("UPDATE users SET stripe_customer_id = :c WHERE id = :id AND stripe_customer_id IS NULL"),
+        {"c": customer_id, "id": user_id},
+    )
+    return str(
+        session.execute(text("SELECT stripe_customer_id FROM users WHERE id = :id"), {"id": user_id}).scalar_one()
+    )
+
+
+# --- webhook inbox (webhook_events) ------------------------------------------------------
+# Provider events live with payments: there is no separate repository for them in this track.
+
+
+@dataclass(frozen=True)
+class StoredEvent:
+    id: int
+    provider: str
+    event_id: str
+    type: str
+    payload: dict[str, Any]
+    processed_at: datetime | None
+    attempts: int
+
+
+def insert_event(session: Session, *, provider: str, event_id: str, type: str, payload: dict[str, Any]) -> int | None:
+    """Store a received event once. Returns the new row id, or None for a redelivery (C1)."""
+    row = session.execute(
+        text(
+            """
+            INSERT INTO webhook_events (provider, event_id, type, payload)
+            VALUES (:provider, :event_id, :type, CAST(:payload AS jsonb))
+            ON CONFLICT (provider, event_id) DO NOTHING
+            RETURNING id
+            """
+        ),
+        {"provider": provider, "event_id": event_id, "type": type, "payload": json.dumps(payload)},
+    ).scalar()
+    return int(row) if row is not None else None
+
+
+def lock_event(session: Session, webhook_event_id: int) -> StoredEvent | None:
+    row = session.execute(
+        text(
+            "SELECT id, provider, event_id, type, payload, processed_at, attempts"
+            " FROM webhook_events WHERE id = :id FOR UPDATE"
+        ),
+        {"id": webhook_event_id},
+    ).one_or_none()
+    if row is None:
+        return None
+    return StoredEvent(row.id, row.provider, row.event_id, row.type, row.payload, row.processed_at, row.attempts)
+
+
+def mark_event_processed(session: Session, webhook_event_id: int, *, now: datetime) -> None:
+    session.execute(
+        text(
+            "UPDATE webhook_events SET processed_at = :now, attempts = attempts + 1, last_error = NULL WHERE id = :id"
+        ),
+        {"now": now, "id": webhook_event_id},
+    )
+
+
+def mark_event_failed(session: Session, webhook_event_id: int, error: str) -> None:
+    session.execute(
+        text("UPDATE webhook_events SET attempts = attempts + 1, last_error = :err WHERE id = :id"),
+        {"err": error[:4000], "id": webhook_event_id},
+    )
