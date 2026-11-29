@@ -1,0 +1,65 @@
+name: Deploy
+
+# Deploys tillset-api to Fly.io after CI passes on main. workflow_run fires when the CI
+# workflow (ci.yml, `name: CI`) finishes; the job runs only if it succeeded, for a push to
+# main, and deploys exactly the commit CI tested (head_sha), not whatever main is by now.
+# Run it by hand from the Actions tab too (workflow_dispatch), for example to redeploy.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time; a newer one waits instead of cancelling a deploy mid-flight.
+concurrency:
+  group: deploy-tillset-api
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://api.tillset.com/readyz
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
+
+      # Remote builder (no Docker on the runner). The release_command in fly.toml runs
+      # `alembic upgrade head` in a temporary machine first; if it fails, flyctl exits non-zero,
+      # no machine is replaced, and this job fails. --ha=false keeps one machine per process
+      # group (the Postgres connection budget in docs/deploy.md assumes it).
+      - name: fly deploy
+        run: >-
+          flyctl deploy --remote-only --ha=false
+          --image-label "git-${GITHUB_SHA_DEPLOYED::12}"
+          --wait-timeout 5m
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          GITHUB_SHA_DEPLOYED: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # Fails loudly: non-zero exit and a ::error:: annotation naming the release to roll back.
+      - name: Smoke check (api /readyz, web home, web -> api proxy)
+        run: |
+          if ! python scripts/healthcheck.py --api https://api.tillset.com --web https://tillset.com; then
+            echo "::error title=Smoke check failed::tillset-api deployed but is not healthy. Logs: flyctl logs -a tillset-api. Roll back: see docs/deploy.md (Rollback)."
+            flyctl releases -a tillset-api --image | head -5 || true
+            exit 1
+          fi
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
