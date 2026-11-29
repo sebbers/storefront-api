@@ -3,25 +3,15 @@ refunds and subscriptions the dashboard metrics read. Rows are inserted directly
 and subscription flows that normally write them are other tracks' code."""
 
 import json
-from collections.abc import Iterator
 from datetime import datetime, timedelta
 from typing import Any
 
-import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import ratelimit
 from tests.factories import make_product
-
-
-@pytest.fixture(autouse=False)
-def fresh_rate_limits() -> Iterator[None]:
-    ratelimit.reset()
-    yield
-    ratelimit.reset()
 
 
 def mount_admin_routers(client: TestClient) -> None:
