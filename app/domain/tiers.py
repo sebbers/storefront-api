@@ -215,3 +215,107 @@ def period_containing(at: datetime) -> Period:
         raise ValueError("period_containing needs an aware datetime")
     utc = at.astimezone(UTC)
     return Period(utc.year, utc.month)
+
+
+# ---------------------------------------------------------------- pricing usage month by month
+#
+# Tiers price ONE month's usage: the free allowance and every tier boundary are per calendar
+# month. An invoice can hold events from more than one month (a total too small to charge
+# carried forward, or a late event for a month that was already invoiced), so each month is
+# priced on its own and the line is the sum of the months.
+#
+# A late event's month may already be billed. Its units are priced where they fall in that
+# month: after the units already billed for it, not from the first unit again. So the charge
+# for a month is price(already billed + new) - price(already billed), which with graduated
+# tiers is exactly the price of the new units at that month's position in the tiers.
+# For `max` meters "already billed + new" is the larger of the two peaks: a late report
+# below the billed peak costs nothing, one above it costs the difference.
+
+
+def combine(a: UsageTotals, b: UsageTotals) -> UsageTotals:
+    """The summary of two disjoint sets of events."""
+    return UsageTotals(a.total + b.total, max(a.peak, b.peak), a.events + b.events)
+
+
+def price_increment(tiers: Sequence[Tier], already: int, quantity: int) -> TieredAmount:
+    """Graduated amount for the units `already + 1 .. quantity` (the units of `quantity` not
+    priced before). `tiers` must come from parse_tiers; requires 0 <= already <= quantity."""
+    if not _is_int(already) or already < 0 or not _is_int(quantity) or quantity < already:
+        raise TierError("quantity_invalid", "Quantities must be non-negative and not below what was already billed")
+    upto = price_tiers(tiers, quantity)
+    before = price_tiers(tiers, already)
+    charges = tuple(
+        TierCharge(a.from_unit, a.up_to, a.unit_cents, a.units - b.units, a.amount_cents - b.amount_cents)
+        for a, b in zip(upto.tiers, before.tiers, strict=True)
+    )
+    return TieredAmount(quantity - already, upto.amount_cents - before.amount_cents, charges)
+
+
+@dataclass(frozen=True, slots=True)
+class MonthUsage:
+    """One meter's events in one calendar month: the ones being priced now, and those of the
+    same month already on an earlier invoice."""
+
+    period: Period
+    usage: UsageTotals
+    billed: UsageTotals = UsageTotals()
+
+
+@dataclass(frozen=True, slots=True)
+class MonthCharge:
+    period: Period
+    usage: UsageTotals
+    already_billed: int  # billable quantity of the month's earlier invoices
+    amount: TieredAmount  # amount.quantity = billable units these events add to the month
+
+    def detail_json(self) -> dict[str, object]:
+        return {
+            "period": self.period.label(),
+            "events": self.usage.events,
+            "total": self.usage.total,
+            "peak": self.usage.peak,
+            "already_billed": self.already_billed,
+            "quantity": self.amount.quantity,
+            "amount_cents": self.amount.amount_cents,
+            "tiers": self.amount.detail_json(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class MeterCharge:
+    """A meter's line: the sum of its months."""
+
+    quantity: int
+    amount_cents: int
+    events: int
+    months: tuple[MonthCharge, ...]
+
+    def detail_json(self) -> list[dict[str, object]]:
+        """The breakdown stored on invoice_lines.tier_detail, one entry per month."""
+        return [m.detail_json() for m in self.months]
+
+
+def price_usage(tiers: Sequence[Tier], aggregation: Aggregation, months: Iterable[MonthUsage]) -> MeterCharge:
+    """Price a meter's usage month by month (oldest first) against `tiers` (from parse_tiers).
+    A month appearing twice is merged."""
+    merged: dict[Period, MonthUsage] = {}
+    for m in months:
+        prev = merged.get(m.period)
+        merged[m.period] = (
+            m if prev is None else MonthUsage(m.period, combine(prev.usage, m.usage), combine(prev.billed, m.billed))
+        )
+    charges: list[MonthCharge] = []
+    for period in sorted(merged):
+        m = merged[period]
+        already = billable_quantity(aggregation, m.billed)
+        upto = billable_quantity(aggregation, combine(m.billed, m.usage))
+        charges.append(MonthCharge(period, m.usage, already, price_increment(tiers, already, upto)))
+    amount = sum(c.amount.amount_cents for c in charges)
+    if amount > MAX_CENTS:
+        raise TierError("amount_too_large", "The amount for this quantity is too large to bill")
+    return MeterCharge(
+        quantity=sum(c.amount.quantity for c in charges),
+        amount_cents=amount,
+        events=sum(c.usage.events for c in charges),
+        months=tuple(charges),
+    )
