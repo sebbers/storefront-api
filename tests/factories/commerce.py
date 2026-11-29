@@ -112,24 +112,31 @@ def send_webhook(
 
 def run_jobs(db: Session, *, kinds: set[str] | None = None, clock: Clock | None = None) -> int:
     """Run queued jobs in the test's own session (the worker opens its own connections, which
-    can't see a rolled-back test's data). Returns how many ran."""
+    can't see a rolled-back test's data). Jobs of other kinds are put back untouched. Returns
+    how many ran."""
     clock = clock or FrozenClock(datetime.now(UTC))
     ran = 0
-    for _ in range(100):
-        jobs = queue.claim(db, "test-worker", now=clock.now(), limit=1)
-        if not jobs:
-            break
-        job = jobs[0]
-        if kinds is not None and job.kind not in kinds:
-            # Not ours to run here: complete it untouched so the loop moves on.
-            queue.complete(db, job.id, "test-worker", now=clock.now())
-            continue
-        handler = get_handler(job.kind)
-        assert handler is not None, job.kind
-        handler(db, job.payload, clock)
-        assert queue.complete(db, job.id, "test-worker", now=clock.now())
+    for _ in range(20):
+        progressed = False
+        for job in queue.claim(db, "test-worker", now=clock.now(), limit=100):
+            if kinds is not None and job.kind not in kinds:
+                db.execute(
+                    text(
+                        "UPDATE jobs SET status = 'queued', locked_by = NULL, locked_until = NULL,"
+                        " attempts = attempts - 1 WHERE id = :id"
+                    ),
+                    {"id": job.id},
+                )
+                continue
+            handler = get_handler(job.kind)
+            assert handler is not None, job.kind
+            handler(db, job.payload, clock)
+            assert queue.complete(db, job.id, "test-worker", now=clock.now())
+            ran += 1
+            progressed = True
         db.commit()
-        ran += 1
+        if not progressed:
+            break
     return ran
 
 
