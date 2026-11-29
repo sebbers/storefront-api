@@ -42,11 +42,19 @@ def list_accounts(db: DB) -> list[AccountOut]:
 def trial_balance(
     db: DB,
     clock: ClockDep,
-    as_of: Annotated[datetime | None, Query(description="Include transactions up to this time (default now)")] = None,
+    as_of: Annotated[
+        datetime | None, Query(description="Count transactions that occurred up to this time (default: all, now)")
+    ] = None,
+    known_at: Annotated[
+        datetime | None,
+        Query(description="Count only transactions posted by this time; with as_of, reproduces a past report"),
+    ] = None,
     currency: Annotated[str, Query(pattern="^[A-Z]{3}$")] = "USD",
 ) -> TrialBalanceOut:
-    """Account balances in debit and credit columns; total debits equal total credits."""
-    return service.trial_balance(db, as_of=as_of or clock.now(), currency=currency)
+    """Account balances in debit and credit columns; total debits equal total credits.
+    `as_of` is by when the money moved, so a backfill of older history restates past trial
+    balances; add `known_at` to see one as it read at that time."""
+    return service.trial_balance(db, as_of=as_of, known_at=known_at, now=clock.now(), currency=currency)
 
 
 @router.get(
@@ -68,7 +76,8 @@ def list_transactions(
 @router.post("/backfill", operation_id="backfillLedger", response_model=BackfillResult, responses=ERRORS)
 def backfill(db: DB, user: Admin) -> BackfillResult:
     """Post every succeeded payment and refund that has no ledger transaction yet. Safe to
-    repeat: already posted sources are skipped."""
+    repeat: already posted sources are skipped. A source that can't be posted is listed in
+    `failed` and the rest are still posted."""
     return service.backfill(db, actor_id=actor_id(user))
 
 

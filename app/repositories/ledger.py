@@ -3,7 +3,8 @@
 Sign convention (see docs/decisions/0006-ledger.md): `ledger_entries.amount_cents` is positive
 for a debit and negative for a credit, and the entries of one transaction sum to zero. Postgres
 enforces both rules: a deferred constraint trigger checks the sum at COMMIT, and another
-trigger rejects every UPDATE and DELETE on entries (corrections are reversing transactions).
+trigger rejects every UPDATE and DELETE on entries (a correction would be a new, reversing
+transaction; see the ADR for what exists today).
 """
 
 import json
@@ -70,32 +71,60 @@ def ensure_accounts(session: Session, specs: list[AccountSpec]) -> dict[str, int
 
 
 def account_balances(
-    session: Session, *, as_of: datetime | None = None, currency: str | None = None
+    session: Session,
+    *,
+    as_of: datetime | None = None,
+    known_at: datetime | None = None,
+    currency: str | None = None,
 ) -> list[AccountBalance]:
-    """Every account with its totals, counting transactions that occurred at or before `as_of`
-    (all of them when None). One row per (account, currency); an account with no entries gets
-    one zero row in `currency` (or USD)."""
+    """Every account with its totals. One row per (account, currency); an account with no
+    entries gets one zero row in `currency` (or USD).
+
+    `as_of` counts transactions that occurred at or before it (by `occurred_at`, the time the
+    money moved); `known_at` counts only those posted (`created_at`) at or before it, so
+    `as_of=X, known_at=X` reproduces the trial balance as it could be read at X even after a
+    backfill posted older history. Each filter is added to the SQL only when it is given: with
+    neither, the entries are summed per account without touching ledger_transactions, and a
+    given filter is a plain range predicate an index can serve (no `:x IS NULL OR ...`)."""
+    where: list[str] = []
+    params: dict[str, Any] = {"default_currency": currency or "USD"}
+    join = ""
+    if as_of is not None or known_at is not None:
+        join = "JOIN ledger_transactions t ON t.id = le.transaction_id"
+    if as_of is not None:
+        where.append("t.occurred_at <= :as_of")
+        params["as_of"] = as_of
+    if known_at is not None:
+        where.append("t.created_at <= :known_at")
+        params["known_at"] = known_at
+    if currency is not None:
+        where.append("le.currency = :currency")
+        params["currency"] = currency
+    # Only these constant fragments are spliced in; every value is a bound parameter.
+    filters = f"WHERE {' AND '.join(where)}" if where else ""
     rows = session.execute(
         text(
-            """
+            f"""
             SELECT a.id, a.code, a.name, a.type,
                    coalesce(e.currency, :default_currency) AS currency,
-                   coalesce(sum(e.amount_cents) FILTER (WHERE e.amount_cents > 0), 0) AS debits,
-                   coalesce(-sum(e.amount_cents) FILTER (WHERE e.amount_cents < 0), 0) AS credits,
-                   coalesce(sum(e.amount_cents), 0) AS balance
+                   coalesce(e.debits, 0) AS debits,
+                   coalesce(e.credits, 0) AS credits,
+                   coalesce(e.balance, 0) AS balance
               FROM ledger_accounts a
               LEFT JOIN (
-                    SELECT le.account_id, le.amount_cents, le.currency
+                    SELECT le.account_id, le.currency,
+                           sum(le.amount_cents) FILTER (WHERE le.amount_cents > 0) AS debits,
+                           -sum(le.amount_cents) FILTER (WHERE le.amount_cents < 0) AS credits,
+                           sum(le.amount_cents) AS balance
                       FROM ledger_entries le
-                      JOIN ledger_transactions t ON t.id = le.transaction_id
-                     WHERE (CAST(:as_of AS timestamptz) IS NULL OR t.occurred_at <= :as_of)
-                       AND (CAST(:currency AS text) IS NULL OR le.currency = :currency)
+                      {join}
+                      {filters}
+                     GROUP BY le.account_id, le.currency
                    ) e ON e.account_id = a.id
-             GROUP BY 1, 2, 3, 4, 5
              ORDER BY a.code, currency
             """
         ),
-        {"as_of": as_of, "currency": currency, "default_currency": currency or "USD"},
+        params,
     ).all()
     return [
         AccountBalance(
@@ -404,41 +433,53 @@ class Posting:
     source_at: datetime | None
 
 
-def succeeded_sources(session: Session, *, start: datetime, end: datetime) -> list[CashSource]:
-    """Payments and refunds that succeeded in [start, end), by their last status change."""
+def reconciliation_snapshot(
+    session: Session, *, start: datetime, end: datetime
+) -> tuple[list[CashSource], list[Posting]]:
+    """The day's succeeded payments and refunds, and the ledger transactions to compare them
+    with, read in ONE statement so both come from the same snapshot.
+
+    Two statements under READ COMMITTED would each see their own snapshot: a webhook that
+    commits between them shows up as a source with no posting (or a posting with no source),
+    a false mismatch that audits and emails every admin.
+
+    Sources: payments and refunds that succeeded in [start, end), by their last status change.
+    Postings: transactions that occurred in [start, end), plus the ones for those sources
+    whatever day they occurred on, each with its net cash movement per provider and its
+    source's current state. The two halves are a UNION rather than one `range OR key IN (...)`
+    predicate, so the key half uses UNIQUE (source_type, source_id) and the range half can use
+    an index on occurred_at."""
     rows = session.execute(
         text(
             """
-            SELECT 'payment' AS source_type, p.id AS source_id, p.provider, p.amount_cents AS cash, p.updated_at AS at
-              FROM payments p
-             WHERE p.status = 'succeeded' AND p.updated_at >= :start AND p.updated_at < :end
-            UNION ALL
-            SELECT 'refund', r.id, p.provider, -r.amount_cents, r.updated_at
-              FROM refunds r JOIN payments p ON p.id = r.payment_id
-             WHERE r.status = 'succeeded' AND r.updated_at >= :start AND r.updated_at < :end
-             ORDER BY at, source_type, source_id
-            """
-        ),
-        {"start": start, "end": end},
-    ).all()
-    return [CashSource(r.source_type, int(r.source_id), r.provider, int(r.cash), r.at) for r in rows]
-
-
-def postings(session: Session, *, start: datetime, end: datetime, sources: list[tuple[str, int]]) -> list[Posting]:
-    """Ledger transactions that occurred in [start, end), plus the ones for `sources` whatever
-    day they occurred on, each with its cash movement and its source's current state."""
-    rows = session.execute(
-        text(
-            """
-            WITH wanted AS (
-                SELECT * FROM unnest(CAST(:types AS text[]), CAST(:ids AS bigint[])) AS w(source_type, source_id)
+            WITH src AS (
+                SELECT CAST('payment' AS text) AS source_type, p.id AS source_id, p.provider,
+                       p.amount_cents AS cash, p.updated_at AS at
+                  FROM payments p
+                 WHERE p.status = 'succeeded' AND p.updated_at >= :start AND p.updated_at < :end
+                UNION ALL
+                SELECT 'refund', r.id, p.provider, -r.amount_cents, r.updated_at
+                  FROM refunds r JOIN payments p ON p.id = r.payment_id
+                 WHERE r.status = 'succeeded' AND r.updated_at >= :start AND r.updated_at < :end
+            ),
+            tx AS (
+                SELECT t.id FROM ledger_transactions t
+                 WHERE t.occurred_at >= :start AND t.occurred_at < :end
+                UNION
+                SELECT t.id FROM src
+                  JOIN ledger_transactions t ON t.source_type = src.source_type AND t.source_id = src.source_id
             )
-            SELECT t.id, t.source_type, t.source_id, t.occurred_at,
-                   coalesce(c.cash, '{}'::jsonb) AS cash,
-                   CASE t.source_type WHEN 'payment' THEN p.status WHEN 'refund' THEN r.status END AS source_status,
+            SELECT 'source' AS row_kind, source_type, source_id, provider, cash, at,
+                   CAST(NULL AS bigint) AS transaction_id, CAST(NULL AS jsonb) AS cash_by_provider,
+                   CAST(NULL AS text) AS source_status, CAST(NULL AS timestamptz) AS source_at
+              FROM src
+            UNION ALL
+            SELECT 'posting', t.source_type, t.source_id, NULL, NULL, t.occurred_at,
+                   t.id, coalesce(c.cash, '{}'::jsonb),
+                   CASE t.source_type WHEN 'payment' THEN p.status WHEN 'refund' THEN r.status END,
                    CASE t.source_type WHEN 'payment' THEN p.updated_at WHEN 'refund' THEN r.updated_at END
-                       AS source_at
-              FROM ledger_transactions t
+              FROM tx
+              JOIN ledger_transactions t ON t.id = tx.id
               LEFT JOIN payments p ON t.source_type = 'payment' AND p.id = t.source_id
               LEFT JOIN refunds r ON t.source_type = 'refund' AND r.id = t.source_id
               LEFT JOIN LATERAL (
@@ -448,25 +489,35 @@ def postings(session: Session, *, start: datetime, end: datetime, sources: list[
                              WHERE e.transaction_id = t.id AND a.code LIKE 'cash:%'
                              GROUP BY 1) x
                    ) c ON true
-             WHERE (t.occurred_at >= :start AND t.occurred_at < :end)
-                OR (t.source_type, t.source_id) IN (SELECT source_type, source_id FROM wanted)
-             ORDER BY t.id
             """
         ),
-        {"start": start, "end": end, "types": [s[0] for s in sources], "ids": [s[1] for s in sources]},
+        {"start": start, "end": end},
     ).all()
-    return [
-        Posting(
-            transaction_id=int(r.id),
-            source_type=r.source_type,
-            source_id=int(r.source_id),
-            occurred_at=r.occurred_at,
-            cash_cents={str(k): int(v) for k, v in (r.cash or {}).items()},
-            source_status=r.source_status,
-            source_at=r.source_at,
-        )
-        for r in rows
-    ]
+    sources = sorted(
+        (
+            CashSource(r.source_type, int(r.source_id), r.provider, int(r.cash), r.at)
+            for r in rows
+            if r.row_kind == "source"
+        ),
+        key=lambda s: (s.at, s.source_type, s.source_id),
+    )
+    postings = sorted(
+        (
+            Posting(
+                transaction_id=int(r.transaction_id),
+                source_type=r.source_type,
+                source_id=int(r.source_id),
+                occurred_at=r.at,
+                cash_cents={str(k): int(v) for k, v in (r.cash_by_provider or {}).items()},
+                source_status=r.source_status,
+                source_at=r.source_at,
+            )
+            for r in rows
+            if r.row_kind == "posting"
+        ),
+        key=lambda p: p.transaction_id,
+    )
+    return sources, postings
 
 
 # ---------------------------------------------------------------- reconciliation runs

@@ -12,8 +12,10 @@ For one UTC day it checks:
 
 A "succeeded on day D" source is one whose status is succeeded and whose last status change
 (`updated_at`) falls in D; posting copies that time into `occurred_at`, so a correct ledger
-lines up day by day. The result is upserted into reconciliation_runs (one row per date, so a
-rerun replaces it). A mismatch is audited and emailed to every admin.
+lines up day by day. Sources and postings are read in a single statement, so both come
+from the same snapshot even under READ COMMITTED. The result is upserted into
+reconciliation_runs (one row per date, so a rerun replaces it). A mismatch is audited and
+emailed to every admin.
 
 `compare` is the pure part and is unit tested on its own.
 """
@@ -203,8 +205,8 @@ def _out(run: repo.Run) -> ReconciliationRunOut:
 def reconcile(session: Session, day: date, *, now: datetime) -> ReconciliationRunOut:
     """Reconcile one UTC day in the caller's transaction and store the run."""
     start, end = day_window(day)
-    sources = repo.succeeded_sources(session, start=start, end=end)
-    postings = repo.postings(session, start=start, end=end, sources=[(s.source_type, s.source_id) for s in sources])
+    # One statement, one snapshot: a webhook committing mid-read can't look like a mismatch.
+    sources, postings = repo.reconciliation_snapshot(session, start=start, end=end)
     result = compare(sources=sources, postings=postings, start=start, end=end)
     summary = ReconciliationSummary(
         date=day,

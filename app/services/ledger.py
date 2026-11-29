@@ -18,13 +18,19 @@ credits.
 Posting is idempotent: one transaction per source, inserted with ON CONFLICT (source_type,
 source_id) DO NOTHING, so a redelivered event, a rerun job or the backfill posts nothing new.
 Posting runs inside the event's transaction, so if it fails the payment or refund rolls back
-with it and is retried: the ledger never silently misses money.
+with it and is retried: the ledger never silently misses money. Only a source whose row says
+`succeeded` is posted; anything else raises (and so rolls the emitter back) rather than record
+money that has not moved.
+
+Refunds of one order are posted one at a time: post_refund locks the order row (FOR UPDATE)
+before reading how much of the order the ledger has already refunded, so two partial refunds
+committing at once can't both split from the same basis.
 
 The pure builders (`payment_lines`, `refund_lines`, `revenue_account`) hold the accounting
 rules and are unit tested without a database.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, cast
@@ -44,6 +50,7 @@ from app.schemas.common import Page
 from app.schemas.ledger import (
     AccountOut,
     AccountType,
+    BackfillFailure,
     BackfillResult,
     EntryOut,
     TransactionOut,
@@ -81,6 +88,21 @@ Side = Literal["debit", "credit"]
 
 class UnbalancedPosting(ValueError):
     pass
+
+
+class SourceNotSucceeded(ValueError):
+    """A payment or refund was handed to the ledger before its row says `succeeded`. Raised
+    (not logged) so the emitting transaction rolls back instead of booking money that hasn't
+    moved; the source is posted when its row and its event agree."""
+
+    def __init__(self, source_type: str, source_id: int, status: str) -> None:
+        super().__init__(f"{source_type} {source_id} is {status!r}, not 'succeeded': not posting it")
+        self.source_type = source_type
+        self.source_id = source_id
+        self.status = status
+
+
+BACKFILL_BATCH = 500
 
 
 def cash_account(provider: str) -> str:
@@ -244,11 +266,12 @@ def post_payment(session: Session, payment_id: int) -> int | None:
         raise LookupError(f"payment {payment_id} not found")
     if repo.transaction_for_source(session, "payment", payment_id) is not None:
         return None
+    if payment.status != "succeeded":
+        log.error("ledger.payment_not_succeeded", payment_id=payment_id, status=payment.status)
+        raise SourceNotSucceeded("payment", payment_id, payment.status)
     order = orders_repo.get(session, payment.order_id)
     if order is None:
         raise LookupError(f"order {payment.order_id} not found")
-    if payment.status != "succeeded":
-        log.warning("ledger.payment_not_succeeded", payment_id=payment_id, status=payment.status)
     revenue = revenue_account(order.kind, repo.order_price_kinds(session, order.id))
     lines = payment_lines(
         provider=payment.provider,
@@ -292,15 +315,22 @@ def post_payment(session: Session, payment_id: int) -> int | None:
 
 def post_refund(session: Session, refund_id: int, *, reported_amount_cents: int | None = None) -> int | None:
     """Post a succeeded refund. The refund row is the source of truth for the amount; if the
-    event reported a different one, that is audited."""
+    event reported a different one, that is audited.
+
+    The order row is locked first, so refunds of one order post one after another: the next
+    one waits for the previous commit and then reads it in `posted_refunds_cents` (READ
+    COMMITTED takes a fresh snapshot per statement), keeping the cumulative tax split exact."""
     refund = repo.refund_source(session, refund_id)
     if refund is None:
         raise LookupError(f"refund {refund_id} not found")
-    if repo.transaction_for_source(session, "refund", refund_id) is not None:
-        return None
-    order = orders_repo.get(session, refund.order_id)
+    order = orders_repo.lock(session, refund.order_id)
     if order is None:
         raise LookupError(f"order {refund.order_id} not found")
+    if repo.transaction_for_source(session, "refund", refund_id) is not None:
+        return None
+    if refund.status != "succeeded":
+        log.error("ledger.refund_not_succeeded", refund_id=refund_id, status=refund.status)
+        raise SourceNotSucceeded("refund", refund_id, refund.status)
     lines = refund_lines(
         provider=refund.provider,
         refund_cents=refund.amount_cents,
@@ -338,24 +368,68 @@ def post_refund(session: Session, refund_id: int, *, reported_amount_cents: int 
     return tx_id
 
 
-def backfill(session: Session, *, actor_id: int | None) -> BackfillResult:
-    """Post every succeeded payment and refund that has no transaction yet, then commit.
-    Idempotent: a second run (or one racing live posting) posts nothing twice."""
-    payment_ids = [tx for pid in repo.unposted_payment_ids(session) if (tx := post_payment(session, pid))]
-    refund_ids = [tx for rid in repo.unposted_refund_ids(session) if (tx := post_refund(session, rid))]
-    result = BackfillResult(
-        payments_posted=len(payment_ids), refunds_posted=len(refund_ids), transaction_ids=payment_ids + refund_ids
+def _chunks(items: list[tuple[str, int]], size: int) -> Iterator[list[tuple[str, int]]]:
+    if not items:
+        yield []
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def backfill(session: Session, *, actor_id: int | None, batch_size: int = BACKFILL_BATCH) -> BackfillResult:
+    """Post every succeeded payment and refund that has no transaction yet. Idempotent: a
+    second run (or one racing live posting) posts nothing twice.
+
+    Each source posts inside its own savepoint, so one bad historical row (its order is
+    missing, its order kind has no revenue account, it stopped being succeeded) is rolled back
+    alone and reported in `failed` while the rest post. Work is committed every `batch_size`
+    sources, each batch with its own audit row, so a long history is many short transactions
+    (the deferred balance trigger checks each batch at its commit) and a crash keeps the
+    batches already done; rerunning picks up the rest."""
+    sources = [("payment", pid) for pid in repo.unposted_payment_ids(session)]
+    sources += [("refund", rid) for rid in repo.unposted_refund_ids(session)]
+    posters: dict[str, Callable[[Session, int], int | None]] = {"payment": post_payment, "refund": post_refund}
+    payments_posted = refunds_posted = 0
+    transaction_ids: list[int] = []
+    failed: list[BackfillFailure] = []
+    for batch_no, batch in enumerate(_chunks(sources, max(batch_size, 1)), start=1):
+        batch_tx: list[int] = []
+        batch_failed: list[BackfillFailure] = []
+        for source_type, source_id in batch:
+            try:
+                with session.begin_nested():
+                    tx_id = posters[source_type](session, source_id)
+            except (LookupError, ValueError) as exc:
+                log.error("ledger.backfill_failed", source_type=source_type, source_id=source_id, error=str(exc))
+                batch_failed.append(BackfillFailure(source_type=source_type, source_id=source_id, error=str(exc)))
+                continue
+            if tx_id is None:
+                continue
+            batch_tx.append(tx_id)
+            if source_type == "payment":
+                payments_posted += 1
+            else:
+                refunds_posted += 1
+        transaction_ids += batch_tx
+        failed += batch_failed
+        audit.record(
+            session,
+            action="ledger.backfill",
+            entity_type="ledger",
+            entity_id=None,
+            actor_id=actor_id,
+            after={
+                "batch": batch_no,
+                "transaction_ids": batch_tx,
+                "failed": [f.model_dump() for f in batch_failed],
+            },
+        )
+        session.commit()
+    return BackfillResult(
+        payments_posted=payments_posted,
+        refunds_posted=refunds_posted,
+        transaction_ids=transaction_ids,
+        failed=failed,
     )
-    audit.record(
-        session,
-        action="ledger.backfill",
-        entity_type="ledger",
-        entity_id=None,
-        actor_id=actor_id,
-        after=result.model_dump(),
-    )
-    session.commit()
-    return result
 
 
 # ---------------------------------------------------------------- admin reads
@@ -383,11 +457,19 @@ def list_accounts(session: Session) -> list[AccountOut]:
     return out
 
 
-def trial_balance(session: Session, *, as_of: datetime, currency: str) -> TrialBalanceOut:
-    """Each account's balance at `as_of` in the debit or credit column. In a correct ledger the
-    columns are equal, because every transaction sums to zero."""
+def trial_balance(
+    session: Session, *, as_of: datetime | None, known_at: datetime | None = None, now: datetime, currency: str
+) -> TrialBalanceOut:
+    """Each account's balance in the debit or credit column. In a correct ledger the columns
+    are equal, because every transaction sums to zero.
+
+    `as_of` is by `occurred_at` (when the money moved), so a backfill that posts older history
+    restates past trial balances. `known_at` limits it to what had been posted by then
+    (`created_at`), which reproduces a trial balance exactly as it read at that time. Without
+    `as_of` every posted transaction counts (postings carry their source's past time, never a
+    future one) and the result is reported as of `now`."""
     lines = []
-    for a in repo.account_balances(session, as_of=as_of, currency=currency):
+    for a in repo.account_balances(session, as_of=as_of, known_at=known_at, currency=currency):
         if a.balance_cents == 0:
             continue
         lines.append(
@@ -402,7 +484,8 @@ def trial_balance(session: Session, *, as_of: datetime, currency: str) -> TrialB
     debits = sum(line.debit_cents for line in lines)
     credits = sum(line.credit_cents for line in lines)
     return TrialBalanceOut(
-        as_of=as_of,
+        as_of=as_of or now,
+        known_at=known_at,
         currency=currency,
         lines=lines,
         total_debits_cents=debits,

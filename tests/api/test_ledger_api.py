@@ -103,6 +103,69 @@ def test_trial_balance_as_of_excludes_later_transactions(admin: TestClient, db: 
     assert before["as_of"].startswith("2026-03-10T13:00:00")
 
 
+def test_trial_balance_known_at_reproduces_a_past_report_after_a_backfill(
+    admin: TestClient, db: Session, user: int
+) -> None:
+    """as_of is by occurred_at, so a backfill restates the past; known_at (created_at) gives
+    the trial balance exactly as it read before the backfill."""
+    pay(db, make_order(db, user, net_cents=1000), 1000, at=DAY)  # accounts now exist
+    reported_at = DAY + timedelta(hours=1)
+    # A transaction posted at the time, inserted with its real created_at.
+    on_time = make_payment(db, make_order(db, user, net_cents=500), 500, at=DAY)
+    tx = db.execute(
+        text(
+            "INSERT INTO ledger_transactions (description, source_type, source_id, occurred_at, created_at)"
+            " VALUES ('on time', 'payment', :p, :at, :at) RETURNING id"
+        ),
+        {"p": on_time, "at": DAY + timedelta(minutes=5)},
+    ).scalar_one()
+    db.execute(
+        text(
+            "INSERT INTO ledger_entries (transaction_id, account_id, amount_cents)"
+            " SELECT :tx, id, CASE code WHEN 'cash:fake' THEN 500 ELSE -500 END FROM ledger_accounts"
+            " WHERE code IN ('cash:fake', 'revenue:checkout')"
+        ),
+        {"tx": tx},
+    )
+    # The first payment was posted "now" (created_at = the test transaction's time), i.e. a backfill.
+    restated = admin.get(f"{BASE}/trial-balance", params={"as_of": reported_at.isoformat()}).json()
+    as_reported = admin.get(
+        f"{BASE}/trial-balance", params={"as_of": reported_at.isoformat(), "known_at": reported_at.isoformat()}
+    ).json()
+    assert by_code(restated["lines"])["cash:fake"]["debit_cents"] == 1500
+    assert by_code(as_reported["lines"])["cash:fake"]["debit_cents"] == 500
+    assert as_reported["known_at"].startswith("2026-03-10T13:00:00") and restated["known_at"] is None
+    assert restated["balanced"] and as_reported["balanced"]
+
+
+def test_trial_balance_without_as_of_reports_now(admin: TestClient, db: Session, user: int) -> None:
+    pay(db, make_order(db, user, net_cents=1000), 1000, at=DAY)
+    body = admin.get(f"{BASE}/trial-balance").json()
+    assert body["as_of"].startswith((DAY + timedelta(days=2)).date().isoformat())
+    assert by_code(body["lines"])["cash:fake"]["debit_cents"] == 1000
+
+
+def test_backfill_reports_failures_in_its_response(
+    admin: TestClient, db: Session, user: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services import ledger
+
+    bad = make_payment(db, make_order(db, user, net_cents=900, kind="invoice", price_kinds=["usage"]), 900)
+    make_payment(db, make_order(db, user, net_cents=100), 100)
+
+    def rule(order_kind: str, price_kinds: object) -> str:
+        if order_kind == "invoice":
+            raise ValueError("simulated")
+        return "revenue:checkout"
+
+    monkeypatch.setattr(ledger, "revenue_account", rule)
+    res = admin.post(f"{BASE}/backfill")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["payments_posted"] == 1 and len(body["transaction_ids"]) == 1
+    assert body["failed"] == [{"source_type": "payment", "source_id": bad, "error": "simulated"}]
+
+
 def test_trial_balance_rejects_a_bad_currency(admin: TestClient) -> None:
     res = admin.get(f"{BASE}/trial-balance", params={"currency": "usd"})
     assert res.status_code == 422
@@ -148,7 +211,7 @@ def test_backfill_posts_missing_history_once_and_is_audited(admin: TestClient, d
     assert first.json()["payments_posted"] == 1 and first.json()["refunds_posted"] == 1
     assert len(first.json()["transaction_ids"]) == 2
     second = admin.post(f"{BASE}/backfill").json()
-    assert second == {"payments_posted": 0, "refunds_posted": 0, "transaction_ids": []}
+    assert second == {"payments_posted": 0, "refunds_posted": 0, "transaction_ids": [], "failed": []}
     rows = audits(db, "ledger.backfill")
     assert len(rows) == 2 and rows[0].actor_id is not None
 

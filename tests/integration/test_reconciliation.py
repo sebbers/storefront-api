@@ -164,3 +164,73 @@ def test_list_runs_pages_by_date(db: Session) -> None:
     assert dates == [date(2020, 1, 3), date(2020, 1, 2), date(2020, 1, 1)]
     with pytest.raises(AppError):
         reconciliation.list_runs(db, status=None, after="bm90LWEtZGF0ZQ", limit=2)
+
+
+def test_day_boundary_a_payment_at_23_59_59_999_belongs_to_that_day_and_one_at_midnight_to_the_next(
+    db: Session, user: int, admins: list[str]
+) -> None:
+    last_moment = datetime(2026, 3, 10, 23, 59, 59, 999_000, tzinfo=UTC)
+    very_last = datetime(2026, 3, 10, 23, 59, 59, 999_999, tzinfo=UTC)
+    midnight = datetime(2026, 3, 11, 0, 0, tzinfo=UTC)
+    late = pay(db, make_order(db, user, net_cents=1000), 1000, at=last_moment)
+    pay(db, make_order(db, user, net_cents=50), 50, at=very_last)
+    pay(db, make_order(db, user, net_cents=2000), 2000, at=midnight)
+    refund(db, late, 300, at=midnight)
+
+    day = reconciliation.reconcile(db, date(2026, 3, 10), now=NOW + timedelta(days=1))
+    assert day.status == "balanced", day.summary.mismatches
+    assert day.summary.counts.model_dump() == {"payments": 2, "refunds": 0, "postings": 2}
+    assert day.summary.providers[0].ledger_cents == 1050
+
+    nxt = reconciliation.reconcile(db, date(2026, 3, 11), now=NOW + timedelta(days=1))
+    assert nxt.status == "balanced", nxt.summary.mismatches
+    assert nxt.summary.counts.model_dump() == {"payments": 1, "refunds": 1, "postings": 2}
+    (fake,) = nxt.summary.providers
+    assert (fake.payments_cents, fake.refunds_cents, fake.ledger_cents) == (2000, 300, 1700)
+    assert reconciliation_emails(db) == []
+
+
+def test_day_boundary_a_posting_dated_across_midnight_is_a_timing_mismatch_on_both_days(
+    db: Session, user: int, admins: list[str]
+) -> None:
+    """The payment succeeded at 23:59:59.999 but its transaction says 00:00:00 next day."""
+    payment = make_payment(
+        db, make_order(db, user, net_cents=1000), 1000, at=datetime(2026, 3, 10, 23, 59, 59, 999_000, tzinfo=UTC)
+    )
+    ledger.post_payment(db, payment)
+    db.execute(
+        text("UPDATE payments SET updated_at = :at WHERE id = :id"),
+        {"at": datetime(2026, 3, 11, 0, 0, tzinfo=UTC), "id": payment},
+    )
+    # The row now says midnight; the ledger kept 23:59:59.999.
+    day = reconciliation.reconcile(db, date(2026, 3, 10), now=NOW + timedelta(days=1))
+    nxt = reconciliation.reconcile(db, date(2026, 3, 11), now=NOW + timedelta(days=1))
+    assert "timing_mismatch" in kinds(day) and "cash_mismatch" in kinds(day)
+    assert "timing_mismatch" in kinds(nxt) and "cash_mismatch" in kinds(nxt)
+
+
+def test_multi_provider_reconciliation_pins_the_mismatch_on_the_right_providers(
+    db: Session, user: int, admins: list[str]
+) -> None:
+    pay(db, make_order(db, user, net_cents=10_000, tax_cents=725), 10_725, provider="stripe")
+    paypal = pay(db, make_order(db, user, net_cents=4000), 4000, provider="paypal")
+    refund(db, paypal, 1500, at=DAY + timedelta(hours=2))
+    pay(db, make_order(db, user, net_cents=999), 999, provider="fake")
+    # Posted through cash:stripe, but the payment row says paypal took the money.
+    misrouted = pay(db, make_order(db, user, net_cents=2500), 2500, provider="stripe")
+    db.execute(text("UPDATE payments SET provider = 'paypal' WHERE id = :id"), {"id": misrouted})
+
+    run = reconciliation.reconcile(db, RUN_DATE, now=NOW)
+    assert run.status == "mismatched"
+    providers = {p.provider: p for p in run.summary.providers}
+    assert set(providers) == {"fake", "paypal", "stripe"}
+    assert (providers["stripe"].expected_cents, providers["stripe"].ledger_cents) == (10_725, 13_225)
+    assert (providers["paypal"].payments_cents, providers["paypal"].refunds_cents) == (6500, 1500)
+    assert (providers["paypal"].expected_cents, providers["paypal"].ledger_cents) == (5000, 2500)
+    assert providers["fake"].difference_cents == 0
+
+    cash = {m.provider: m for m in run.summary.mismatches if m.kind == "cash_mismatch"}
+    assert set(cash) == {"stripe", "paypal"}  # fake is fine and isn't reported
+    assert (cash["stripe"].expected_cents, cash["stripe"].actual_cents) == (10_725, 13_225)
+    (amount,) = [m for m in run.summary.mismatches if m.kind == "amount_mismatch"]
+    assert (amount.source_id, amount.provider) == (misrouted, "paypal")

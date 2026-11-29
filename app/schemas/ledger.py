@@ -36,7 +36,10 @@ class TrialBalanceLine(BaseModel):
 
 
 class TrialBalanceOut(BaseModel):
-    as_of: datetime
+    as_of: datetime = Field(description="Transactions that occurred at or before this time are counted")
+    known_at: datetime | None = Field(
+        default=None, description="If set, only transactions posted at or before this time are counted"
+    )
     currency: str
     lines: list[TrialBalanceLine]
     total_debits_cents: int
@@ -63,10 +66,17 @@ class TransactionOut(BaseModel):
     entries: list[EntryOut]
 
 
+class BackfillFailure(BaseModel):
+    source_type: Literal["payment", "refund"]
+    source_id: int
+    error: str = Field(description="Why this source could not be posted; nothing was posted for it")
+
+
 class BackfillResult(BaseModel):
     payments_posted: int
     refunds_posted: int
     transaction_ids: list[int]
+    failed: list[BackfillFailure] = Field(description="Sources skipped because posting them failed")
 
 
 class ReconciliationRunIn(BaseModel):
