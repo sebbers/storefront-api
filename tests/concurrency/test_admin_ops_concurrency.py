@@ -3,17 +3,20 @@ concurrent replays of one webhook event, the replayed jobs running at once, and 
 retrying the same dead job."""
 
 import threading
+import time
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
+import pytest
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.db import new_session
 from app.errors import AppError
 from app.jobs import queue
-from app.services import admin_ops, webhooks
-from tests.factories import make_product
+from app.services import admin_ops, idempotency, webhooks
+from tests.factories import make_product, make_user
 from tests.factories.commerce import add_keys, committed_order, make_fake
 
 
@@ -107,3 +110,67 @@ def test_two_admins_retry_the_same_dead_job(committed_db: None) -> None:
     assert isinstance(errors[0], AppError) and errors[0].code == "job_not_retryable"
     assert scalar("SELECT status FROM jobs WHERE id = :id", id=job_id) == "queued"
     assert scalar("SELECT count(*) FROM audit_log WHERE action = 'job.retry'") == 1
+
+
+def test_grant_that_lost_its_idempotency_lease_rolls_back(committed_db: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A grant outlives its lease; a retry with the same key takes the row over and grants.
+    The first must not commit its grant too: one key, one redemption order."""
+    with new_session() as s:
+        user = make_user(s)
+        _, price = make_product(s)
+        s.commit()
+    now = datetime.now(UTC)
+    key = "grant-lease-0001"
+    first_started: list[idempotency.Started] = []
+    real_begin, real_grant = idempotency.begin, admin_ops._grant
+    first_granted = threading.Event()
+
+    def begin(session: Session, **kw: Any) -> idempotency.Started | idempotency.Replay:
+        out = real_begin(session, **kw)
+        if threading.current_thread().name == "first" and isinstance(out, idempotency.Started):
+            first_started.append(out)
+        return out
+
+    def slow_grant(session: Session, *args: Any, **kw: Any) -> int:
+        order_id = real_grant(session, *args, **kw)
+        if threading.current_thread().name == "first":
+            first_granted.set()
+            # Stall (past the lease) until the retry has claimed the key.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                lease = scalar(
+                    "SELECT response_body->>'lease' FROM idempotency_keys WHERE id = :id", id=first_started[0].record_id
+                )
+                if lease != first_started[0].lease:
+                    break
+                time.sleep(0.02)
+        return order_id
+
+    monkeypatch.setattr(idempotency, "begin", begin)
+    monkeypatch.setattr(admin_ops, "_grant", slow_grant)
+    outcomes: dict[str, object] = {}
+
+    def run(at: datetime) -> None:
+        try:
+            with new_session() as s:
+                outcomes[threading.current_thread().name] = admin_ops.grant_product(
+                    s, user, price, actor_id=None, actor_scope="admin:1", now=at, idempotency_key=key
+                ).id
+        except BaseException as exc:
+            outcomes[threading.current_thread().name] = exc
+
+    first = threading.Thread(target=run, args=(now,), name="first")
+    first.start()
+    assert first_granted.wait(30)
+    retry = threading.Thread(target=run, args=(now + idempotency.LEASE + timedelta(seconds=1),), name="retry")
+    retry.start()
+    first.join(60)
+    retry.join(60)
+
+    lost = outcomes["first"]
+    assert isinstance(lost, AppError) and lost.code == "request_in_progress"
+    assert isinstance(outcomes["retry"], int)
+    assert scalar("SELECT count(*) FROM orders WHERE user_id = :u AND kind = 'redemption'", u=user) == 1
+    assert scalar("SELECT count(*) FROM audit_log WHERE action = 'customer.grant'") == 1
+    assert scalar("SELECT max(id) FROM orders WHERE user_id = :u", u=user) == outcomes["retry"]
+    assert scalar("SELECT status FROM idempotency_keys WHERE key = :k", k=key) == "completed"

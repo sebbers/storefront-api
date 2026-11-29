@@ -64,7 +64,10 @@ def revoke_sessions(customer_id: int, db: DB, user: Admin, clock: ClockDep) -> S
     responses={
         **NOT_FOUND,
         400: {"model": ErrorResponse, "description": "idempotency_key_invalid"},
-        409: {"model": ErrorResponse, "description": "subscription_exists, request_in_progress"},
+        409: {
+            "model": ErrorResponse,
+            "description": "subscription_exists, price_inactive, recurring_grant_unsupported, request_in_progress",
+        },
         422: {"model": ErrorResponse, "description": "idempotency_key_reused, invalid_request"},
     },
 )
@@ -79,7 +82,9 @@ def grant_product(
     ] = None,
 ) -> AdminOrderDetail:
     """Give the customer a product at no charge: a paid 0-total `redemption` order, fulfilled
-    like a purchase (license keys, downloads, subscription for a recurring price)."""
+    like a purchase (license keys, downloads, subscription for a recurring price). Only an
+    active price of an active product can be granted; a recurring grant is refused with
+    recurring_grant_unsupported while nothing starts its subscription."""
     return service.grant_product(
         db,
         customer_id,

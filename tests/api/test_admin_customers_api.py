@@ -208,13 +208,84 @@ def test_grant_with_an_empty_key_pool_still_pays_and_flags_shortage(client: Test
     assert shortage == 1
 
 
-def test_grant_recurring_price(client: TestClient, db: Session) -> None:
+def _grant_counts(db: Session, user: int) -> tuple[int, int, int]:
+    orders = db.execute(text("SELECT count(*) FROM orders WHERE user_id = :u"), {"u": user}).scalar_one()
+    return orders, len(audit_rows(db, "customer.grant")), len(emails(db, "receipt"))
+
+
+def test_grant_recurring_price_is_refused_while_nothing_starts_the_subscription(
+    client: TestClient, db: Session
+) -> None:
+    """Without an order.paid subscriber that starts the subscription, a recurring grant would
+    be a paid 0 order (and a receipt) that delivers nothing, repeatable forever."""
     user = make_user(db)
     _, price = make_product(db, kind="recurring", interval="month")
     login_admin(client, db)
     res = client.post(f"{API}/customers/{user}/grant", json={"price_id": price})
+    assert res.status_code == 409, res.text
+    assert res.json()["error"] == {
+        "code": "recurring_grant_unsupported",
+        "message": res.json()["error"]["message"],
+        "field": "price_id",
+    }
+    assert _grant_counts(db, user) == (0, 0, 0)
+
+
+def test_grant_recurring_price_starts_a_subscription(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a subscriber that starts the subscription on order.paid (the subscriptions track's
+    job), the grant goes through and the customer has a live subscription."""
+    from app import events
+
+    def start_subscription(session: Session, *, order_id: int, user_id: int) -> None:
+        row = session.execute(
+            text(
+                "SELECT o.kind, oi.product_id, oi.price_id, oi.price_kind FROM orders o"
+                " JOIN order_items oi ON oi.order_id = o.id WHERE o.id = :o"
+            ),
+            {"o": order_id},
+        ).one()
+        if row.kind == "redemption" and row.price_kind == "recurring":
+            make_subscription(session, user_id, row.product_id, row.price_id)
+
+    monkeypatch.setitem(events._subscribers, "order.paid", [*events.subscribers("order.paid"), start_subscription])
+    user = make_user(db)
+    product, price = make_product(db, kind="recurring", interval="month")
+    login_admin(client, db)
+    res = client.post(f"{API}/customers/{user}/grant", json={"price_id": price})
     assert res.status_code == 201, res.text
     assert res.json()["items"][0]["price_kind"] == "recurring"
+    live = db.execute(
+        text(
+            "SELECT count(*) FROM subscriptions WHERE user_id = :u AND product_id = :p"
+            " AND status IN ('trialing', 'active', 'past_due')"
+        ),
+        {"u": user, "p": product},
+    ).scalar_one()
+    assert live == 1
+    # Now the live subscription blocks a second grant.
+    again = client.post(f"{API}/customers/{user}/grant", json={"price_id": price})
+    assert again.status_code == 409 and again.json()["error"]["code"] == "subscription_exists"
+
+
+@pytest.mark.parametrize("state", ["price_deactivated", "product_archived", "product_draft"])
+def test_grant_refuses_a_price_no_longer_on_sale(client: TestClient, db: Session, state: str) -> None:
+    user = make_user(db)
+    product, price = make_product(db, license=True)
+    add_keys(db, product, 1)
+    if state == "price_deactivated":
+        db.execute(text("UPDATE prices SET active = false WHERE id = :p"), {"p": price})
+    else:
+        status = "archived" if state == "product_archived" else "draft"
+        db.execute(text("UPDATE products SET status = :s WHERE id = :p"), {"s": status, "p": product})
+    login_admin(client, db)
+    res = client.post(f"{API}/customers/{user}/grant", json={"price_id": price})
+    assert res.status_code == 409, res.text
+    assert (res.json()["error"]["code"], res.json()["error"]["field"]) == ("price_inactive", "price_id")
+    assert _grant_counts(db, user) == (0, 0, 0)
+    assigned = db.execute(text("SELECT count(*) FROM license_keys WHERE order_item_id IS NOT NULL")).scalar_one()
+    assert assigned == 0
 
 
 def test_grant_refuses_a_second_live_subscription(client: TestClient, db: Session) -> None:
