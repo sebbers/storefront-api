@@ -1,14 +1,18 @@
 """Promotions test helpers: discounts, product scopes, redeem codes, admin login."""
 
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from itertools import count
 from typing import Any
 
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.orm import Session
 
+from app.db import get_engine, new_session
 from tests.factories import login, make_user
 
 _seq = count(1)
@@ -92,3 +96,65 @@ def idem_key() -> str:
 
 
 NOW = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+
+# ---------------------------------------------------------------- concurrency
+
+
+def _blocked_sessions(conn: Connection) -> int:
+    return int(
+        conn.execute(
+            text(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                " AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+            )
+        ).scalar_one()
+    )
+
+
+def race(work: list[Callable[[Session], object]]) -> tuple[list[object], list[BaseException]]:
+    """Run each function in its own thread and transaction, all starting together. A worker
+    commits only once every other worker has either finished its work too or is blocked on a
+    row lock (seen in pg_stat_activity), so the transactions provably overlap: the losers are
+    waiting on the winner's lock, not running after it. (A plain "everyone finished" barrier
+    would deadlock here, since the losers can't finish while the winner holds the lock.)"""
+    n = len(work)
+    start = threading.Barrier(n, timeout=30)
+    done = [0]
+    guard = threading.Lock()
+    results: list[object] = []
+    errors: list[BaseException] = []
+
+    def wait_for_overlap() -> None:
+        deadline = time.monotonic() + 30
+        with get_engine().connect() as conn:
+            while time.monotonic() < deadline:
+                with guard:
+                    pending = n - done[0]
+                if pending == 0 or _blocked_sessions(conn) >= pending:
+                    return
+                conn.rollback()
+                time.sleep(0.01)
+        raise TimeoutError("the other transactions neither finished nor blocked")
+
+    def worker(fn: Callable[[Session], object]) -> None:
+        try:
+            with new_session() as s:
+                start.wait()
+                try:
+                    out = fn(s)
+                finally:
+                    with guard:
+                        done[0] += 1
+                wait_for_overlap()
+                s.commit()
+                results.append(out)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(fn,)) for fn in work]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(90)
+    return results, errors

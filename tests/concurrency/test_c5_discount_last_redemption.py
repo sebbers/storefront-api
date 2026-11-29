@@ -1,19 +1,18 @@
 """C5: a discount with one redemption left, used by two orders paid at the same moment, is
 redeemed exactly once. Both orders were placed while the slot was free (checkout validated the
 code for each), then their payments are processed in two real transactions that start together
-(threading.Barrier) and only commit once both have done their work. Both orders end paid."""
+(threading.Barrier); the winner commits only once the loser is blocked on its row lock, so the
+overlap is real. Both orders end paid."""
 
-import threading
-import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from sqlalchemy import Connection, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.auth.sessions import CurrentUser
-from app.db import get_engine, new_session
+from app.db import new_session
 from app.payments.provider import WebhookEvent
 from app.repositories import carts as carts_repo
 from app.repositories import orders as orders_repo
@@ -22,65 +21,7 @@ from app.services import checkout as checkout_service
 from app.services import discounts, fulfilment, webhooks
 from tests.factories import make_product, make_user
 from tests.factories.commerce import make_fake, new_key
-from tests.factories.promotions import make_discount, make_order
-
-
-def _blocked_sessions(conn: Connection) -> int:
-    return int(
-        conn.execute(
-            text(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
-                " AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
-            )
-        ).scalar_one()
-    )
-
-
-def race(work: list[Callable[[Session], object]]) -> tuple[list[object], list[BaseException]]:
-    """Run each function in its own thread and transaction, all starting together. A worker
-    commits only once every other worker has either finished its work too or is blocked on a
-    row lock (seen in pg_stat_activity), so the transactions provably overlap: the losers are
-    waiting on the winner's lock, not running after it. (A plain "everyone finished" barrier
-    would deadlock here, since the losers can't finish while the winner holds the lock.)"""
-    n = len(work)
-    start = threading.Barrier(n, timeout=30)
-    done = [0]
-    guard = threading.Lock()
-    results: list[object] = []
-    errors: list[BaseException] = []
-
-    def wait_for_overlap() -> None:
-        deadline = time.monotonic() + 30
-        with get_engine().connect() as conn:
-            while time.monotonic() < deadline:
-                with guard:
-                    pending = n - done[0]
-                if pending == 0 or _blocked_sessions(conn) >= pending:
-                    return
-                conn.rollback()
-                time.sleep(0.01)
-        raise TimeoutError("the other transactions neither finished nor blocked")
-
-    def worker(fn: Callable[[Session], object]) -> None:
-        try:
-            with new_session() as s:
-                start.wait()
-                out = fn(s)
-                with guard:
-                    done[0] += 1
-                wait_for_overlap()
-                s.commit()
-                results.append(out)
-        except BaseException as exc:
-            errors.append(exc)
-            start.abort()
-
-    threads = [threading.Thread(target=worker, args=(fn,)) for fn in work]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(90)
-    return results, errors
+from tests.factories.promotions import make_discount, make_order, race
 
 
 def discounted_order(fake: object, *, price_id: int, code: str) -> tuple[int, int]:
