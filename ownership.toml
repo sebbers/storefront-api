@@ -1,0 +1,40 @@
+# Which paths each parallel track may change. Checked with `agentflow ownership --base main`.
+# The foundation (everything not listed) is shared and read-only for tracks.
+
+[agents.auth]
+paths = ["app/services/auth.py", "app/services/oauth.py", "app/repositories/users.py",
+         "app/api/auth.py", "app/api/oauth.py", "app/api/account/profile.py", "app/schemas/auth.py",
+         "app/emails/templates/verify_email.py", "app/emails/templates/reset_password.py",
+         "app/emails/templates/change_email.py", "app/emails/templates/welcome.py",
+         "tests/**/test_auth_*.py", "tests/**/test_oauth*.py", "tests/factories/auth.py"]
+
+[agents.catalog]
+paths = ["app/repositories/catalog.py", "app/services/catalog.py", "app/api/catalog.py",
+         "app/api/admin/products.py", "app/schemas/catalog.py", "scripts/seed.py", "scripts/create_admin.py",
+         "tests/**/test_catalog*.py", "tests/**/test_admin_products*.py", "tests/factories/catalog.py"]
+
+[agents.commerce]
+paths = ["app/domain/pricing.py", "app/domain/order_state.py", "app/domain/payment_state.py",
+         "app/repositories/carts.py", "app/repositories/orders.py", "app/repositories/payments.py",
+         "app/repositories/license_keys.py", "app/services/cart.py", "app/services/checkout.py",
+         "app/services/fulfilment.py", "app/services/webhooks.py", "app/services/idempotency.py",
+         "app/payments/stripe_provider.py", "app/api/cart.py", "app/api/checkout.py",
+         "app/api/account/orders.py", "app/api/webhooks.py", "app/handlers/payments.py",
+         "app/handlers/cart_merge.py", "app/schemas/cart.py", "app/schemas/orders.py",
+         "app/emails/templates/receipt.py", "app/emails/templates/license_key_shortage.py",
+         "tests/**/test_cart*.py", "tests/**/test_checkout*.py", "tests/**/test_webhook*.py",
+         "tests/**/test_fulfilment*.py", "tests/**/test_orders*.py", "tests/**/test_pricing*.py",
+         "tests/**/test_order_state*.py", "tests/**/test_c1_*.py", "tests/**/test_c2_*.py",
+         "tests/**/test_c3_*.py", "tests/**/test_c7_*.py", "tests/**/test_c8_*.py", "tests/**/test_c9_*.py",
+         "tests/factories/commerce.py"]
+
+[agents.analytics]
+paths = ["app/services/experiments.py", "app/services/analytics.py", "app/services/metrics.py",
+         "app/domain/experiments.py", "app/repositories/analytics.py", "app/api/events.py",
+         "app/api/experiments.py", "app/api/admin/experiments.py", "app/api/admin/metrics.py",
+         "app/handlers/analytics.py", "app/schemas/analytics.py", "docs/decisions/0002-*.md",
+         "tests/**/test_experiment*.py", "tests/**/test_analytics*.py", "tests/**/test_metrics*.py",
+         "tests/factories/analytics.py"]
+
+[shared]
+paths = ["uv.lock", "pyproject.toml"]

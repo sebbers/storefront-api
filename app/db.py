@@ -6,11 +6,12 @@ In tests the Session is bound to an outer transaction with `join_transaction_mod
 "create_savepoint"`, so those commits only release savepoints and every test rolls back.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from functools import lru_cache
+from typing import Any, cast
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import CursorResult, Engine, TextClause, create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
@@ -67,3 +68,9 @@ def get_session() -> Iterator[Session]:
 
 def ping(session: Session) -> bool:
     return bool(session.execute(text("SELECT 1")).scalar_one() == 1)
+
+
+def execute_count(session: Session, statement: TextClause, params: Mapping[str, Any] | None = None) -> int:
+    """Run an UPDATE/DELETE and return how many rows it touched."""
+    result = cast(CursorResult[Any], session.execute(statement, params or {}))
+    return int(result.rowcount)

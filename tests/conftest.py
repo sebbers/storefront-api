@@ -40,9 +40,7 @@ def migrated() -> None:
 def db() -> Iterator[Session]:
     connection = get_engine().connect()
     outer = connection.begin()
-    session = Session(
-        bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
-    )
+    session = Session(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
     try:
         yield session
     finally:
@@ -63,10 +61,7 @@ def truncate_all() -> None:
     with get_engine().begin() as conn:
         tables = (
             conn.execute(
-                text(
-                    "SELECT tablename FROM pg_tables"
-                    " WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
-                )
+                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'alembic_version'")
             )
             .scalars()
             .all()

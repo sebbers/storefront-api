@@ -8,9 +8,7 @@ from fastapi.responses import JSONResponse
 class AppError(Exception):
     status = 400
 
-    def __init__(
-        self, code: str, message: str, *, field: str | None = None, status: int | None = None
-    ):
+    def __init__(self, code: str, message: str, *, field: str | None = None, status: int | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
@@ -44,9 +42,7 @@ class Forbidden(AppError):
         super().__init__("forbidden", message)
 
 
-def error_body(
-    code: str, message: str, field: str | None = None
-) -> dict[str, dict[str, str | None]]:
+def error_body(code: str, message: str, field: str | None = None) -> dict[str, dict[str, str | None]]:
     return {"error": {"code": code, "message": message, "field": field}}
 
 

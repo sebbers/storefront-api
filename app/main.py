@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.deps import DB
 from app.errors import install_error_handlers
 from app.log import configure_logging
-from app.middleware import request_id_middleware
+from app.middleware import csrf_middleware, request_id_middleware
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -25,6 +25,7 @@ def create_app() -> FastAPI:
     configure_logging(settings.log_level, json=settings.log_json)
 
     app = FastAPI(title="Storefront API", version="0.1.0", openapi_url="/api/v1/openapi.json")
+    app.middleware("http")(csrf_middleware)
     app.middleware("http")(request_id_middleware)
     install_error_handlers(app)
 
@@ -48,8 +49,10 @@ def create_app() -> FastAPI:
         return {"status": "ready"}
 
     from app.api import register_routers
+    from app.plugins import load_handlers
 
     register_routers(app)
+    load_handlers()
     return app
 
 
