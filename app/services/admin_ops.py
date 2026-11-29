@@ -492,7 +492,6 @@ def replay_webhook_event(session: Session, event_id: int, *, actor_id: int | Non
     dedupe_key = f"webhook-replay:{event_id}:{n}"
     job_id = queue.enqueue(session, "process_webhook", {"webhook_event_id": event_id}, dedupe_key=dedupe_key)
     if job_id is None:
-        session.rollback()
         raise Conflict("replay_conflict", "This replay was already enqueued; try again")
     audit.record(
         session,
@@ -539,7 +538,6 @@ def retry_job(session: Session, job_id: int, *, actor_id: int | None) -> AdminJo
     if row is None:
         raise NotFound("job")
     if not queue.retry_dead(session, job_id):
-        session.rollback()
         raise Conflict("job_not_retryable", f"Only dead or failed jobs can be retried; this one is {row['status']}")
     audit.record(
         session,
