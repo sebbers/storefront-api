@@ -108,6 +108,13 @@ def test_csv_handles_crlf_and_quotes() -> None:
     assert parse_license_keys_csv('license_key\r\n"AAA-1"\r\nBBB-2\r\n') == ["AAA-1", "BBB-2"]
 
 
+@pytest.mark.parametrize("body", ["A" * 200_000, "short\n" + "B" * 131_073 + "\n"])
+def test_csv_with_oversized_field_is_a_clean_422(body: str) -> None:
+    with pytest.raises(AppError) as exc:
+        parse_license_keys_csv(body)
+    assert (exc.value.code, exc.value.status, exc.value.field) == ("invalid_request", 422, "keys")
+
+
 def test_normalize_dedupes_in_order_and_counts_received() -> None:
     received, unique = normalize_license_keys(["B", " A ", "", "B", "C", "A"])
     assert received == 5

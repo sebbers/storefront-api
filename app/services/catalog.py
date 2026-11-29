@@ -55,11 +55,14 @@ def parse_license_keys_csv(body: str) -> list[str]:
     """Keys from a CSV or plain text body: the first column of each row. Blank rows are skipped,
     and so is a header row whose first cell is "key" / "license_key"."""
     keys: list[str] = []
-    for i, row in enumerate(csv.reader(io.StringIO(body.lstrip("﻿")))):
-        cell = row[0].strip() if row else ""
-        if i == 0 and cell.lower() in _KEY_HEADERS:
-            continue
-        keys.append(cell)
+    try:
+        for i, row in enumerate(csv.reader(io.StringIO(body.lstrip("﻿")))):
+            cell = row[0].strip() if row else ""
+            if i == 0 and cell.lower() in _KEY_HEADERS:
+                continue
+            keys.append(cell)
+    except csv.Error as exc:  # e.g. a field over csv's field size limit, or a NUL byte
+        raise AppError("invalid_request", "Malformed CSV", field="keys", status=422) from exc
     return keys
 
 

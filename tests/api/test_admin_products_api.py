@@ -1,10 +1,18 @@
 """Admin product editor endpoints through the HTTP layer."""
 
+import warnings
+from pathlib import Path
+
 import pytest
+from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.api.admin.products import router as admin_products_router
+from app.api.catalog import discovery_finds_admin_package
+from app.main import create_app
+from app.plugins import import_submodules
 from tests.factories import login, make_user
 from tests.factories.catalog import (
     assign_key_to_new_order_item,
@@ -86,6 +94,46 @@ def test_route_table_matches_openapi(client: TestClient) -> None:
     # The API offers no way to edit a price: only create and deactivate.
     assert not any(p.startswith("/api/v1/admin/prices/{price_id}") and m in {"PUT", "PATCH"} for m, p in paths)
     assert ("POST", "/api/v1/admin/prices/{price_id}/deactivate") in paths
+
+
+def _duplicate_operation_warnings(app: FastAPI) -> list[str]:
+    app.openapi_schema = None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        app.openapi()
+    return [str(w.message) for w in caught if "Duplicate Operation ID" in str(w.message)]
+
+
+def test_every_route_is_mounted_exactly_once() -> None:
+    # A route mounted twice (discovery plus the admin fallback) shows up as a duplicate
+    # operation id when the schema is built; the paths dict in the schema would hide it.
+    assert _duplicate_operation_warnings(create_app()) == []
+
+
+def test_double_mount_detector_catches_a_double_mount() -> None:
+    app = FastAPI()
+    api = APIRouter(prefix="/api/v1")
+    api.include_router(admin_products_router)
+    api.include_router(admin_products_router)
+    app.include_router(api)
+    assert any("listAdminProducts" in w for w in _duplicate_operation_warnings(app))
+
+
+@pytest.mark.parametrize(("with_init", "expected"), [(False, False), (True, True)])
+def test_admin_fallback_follows_what_discovery_sees(tmp_path: Path, with_init: bool, expected: bool) -> None:
+    (tmp_path / "admin").mkdir()
+    (tmp_path / "admin" / "products.py").write_text("router = None\n")
+    if with_init:
+        # The foundation adding app/api/admin/__init__.py: discovery mounts it, the fallback stays off.
+        (tmp_path / "admin" / "__init__.py").write_text("")
+    assert discovery_finds_admin_package([str(tmp_path)]) is expected
+
+
+def test_admin_fallback_matches_the_real_package() -> None:
+    import app.api as api_pkg
+
+    discovered = {m.__name__ for m in import_submodules("app.api")}
+    assert discovery_finds_admin_package(api_pkg.__path__) == ("app.api.admin.products" in discovered)
 
 
 # ---------------------------------------------------------------- products
@@ -334,6 +382,7 @@ def test_load_keys_never_reassigns(client: TestClient, db: Session, admin: int) 
         ("{not json", "application/json", 422, "invalid_request"),
         ('{"keys": ["has space"]}', "application/json", 400, "invalid_license_key"),
         ("<keys/>", "application/xml", 415, "unsupported_media_type"),
+        ("A" * 200_000, "text/csv", 422, "invalid_request"),
     ],
 )
 def test_load_keys_bad_bodies(

@@ -1,7 +1,9 @@
 """Public catalog: what the storefront shows to everyone. Only active products appear."""
 
+import importlib
+import pkgutil
+from collections.abc import Iterable
 from enum import Enum
-from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
@@ -56,10 +58,20 @@ def get_product(slug: str, db: DB) -> ProductDetail:
     return service.get_public_product(db, slug)
 
 
-# app/api/admin/ has no __init__.py on main, so router discovery (pkgutil.walk_packages) skips
-# it. Until the foundation adds one, mount the admin products router from here. Once the file
-# exists, discovery mounts it and this branch turns itself off.
-if not (Path(__file__).parent / "admin" / "__init__.py").exists():
+def discovery_finds_admin_package(api_path: Iterable[str]) -> bool:
+    """Would router discovery (pkgutil.walk_packages over app.api) descend into app.api.admin?
+
+    Asks the same import machinery discovery uses instead of looking for a file on disk, so the
+    answer stays right if the app runs from a wheel or zip. pkgutil lists only regular packages
+    (with an __init__.py); a bare directory is a namespace package that discovery skips."""
+    return any(info.name == "admin" and info.ispkg for info in pkgutil.iter_modules(list(api_path)))
+
+
+# Temporary: app/api/admin/ has no __init__.py on main, so discovery skips it and the admin
+# products router is mounted from here. Once the foundation adds that file, discovery mounts the
+# router itself and this turns off, so it is never mounted twice. Remove this block in the same
+# merge that adds the file (tests/api/test_admin_products_api.py guards against double mounts).
+if not discovery_finds_admin_package(importlib.import_module("app.api").__path__):
     from app.api.admin.products import router as _admin_products_router
 
     router.include_router(_admin_products_router)
