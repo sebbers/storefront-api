@@ -214,10 +214,19 @@ def _grant_counts(db: Session, user: int) -> tuple[int, int, int]:
 
 
 def test_grant_recurring_price_is_refused_while_nothing_starts_the_subscription(
-    client: TestClient, db: Session
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without an order.paid subscriber that starts the subscription, a recurring grant would
-    be a paid 0 order (and a receipt) that delivers nothing, repeatable forever."""
+    be a paid 0 order (and a receipt) that delivers nothing, repeatable forever. (The
+    subscriptions track's subscriber is removed here to keep this guard tested.)"""
+    from app import events
+    from app.handlers import subscriptions as subscription_handlers
+
+    monkeypatch.setitem(
+        events._subscribers,
+        "order.paid",
+        [f for f in events.subscribers("order.paid") if f is not subscription_handlers.start_or_renew_on_order_paid],
+    )
     user = make_user(db)
     _, price = make_product(db, kind="recurring", interval="month")
     login_admin(client, db)
@@ -231,25 +240,10 @@ def test_grant_recurring_price_is_refused_while_nothing_starts_the_subscription(
     assert _grant_counts(db, user) == (0, 0, 0)
 
 
-def test_grant_recurring_price_starts_a_subscription(
-    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With a subscriber that starts the subscription on order.paid (the subscriptions track's
-    job), the grant goes through and the customer has a live subscription."""
-    from app import events
-
-    def start_subscription(session: Session, *, order_id: int, user_id: int) -> None:
-        row = session.execute(
-            text(
-                "SELECT o.kind, oi.product_id, oi.price_id, oi.price_kind FROM orders o"
-                " JOIN order_items oi ON oi.order_id = o.id WHERE o.id = :o"
-            ),
-            {"o": order_id},
-        ).one()
-        if row.kind == "redemption" and row.price_kind == "recurring":
-            make_subscription(session, user_id, row.product_id, row.price_id)
-
-    monkeypatch.setitem(events._subscribers, "order.paid", [*events.subscribers("order.paid"), start_subscription])
+def test_grant_recurring_price_starts_a_subscription(client: TestClient, db: Session) -> None:
+    """Seam ops <-> subscriptions: the subscriptions track's real order.paid subscriber starts
+    the subscription for the granted (kind='redemption', $0, no payment) order in the same
+    transaction, so the grant goes through and the customer has a live subscription."""
     user = make_user(db)
     product, price = make_product(db, kind="recurring", interval="month")
     login_admin(client, db)
@@ -264,6 +258,11 @@ def test_grant_recurring_price_starts_a_subscription(
         {"u": user, "p": product},
     ).scalar_one()
     assert live == 1
+    sub = db.execute(
+        text("SELECT status, payment_method_id FROM subscriptions WHERE user_id = :u AND product_id = :p"),
+        {"u": user, "p": product},
+    ).one()
+    assert (sub.status, sub.payment_method_id) == ("active", None)  # a grant has no card
     # Now the live subscription blocks a second grant.
     again = client.post(f"{API}/customers/{user}/grant", json={"price_id": price})
     assert again.status_code == 409 and again.json()["error"]["code"] == "subscription_exists"
