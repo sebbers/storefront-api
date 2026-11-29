@@ -29,19 +29,18 @@ from sqlalchemy.orm import Session
 from app import audit
 from app.domain.tiers import (
     Aggregation,
+    MeterCharge,
+    MonthUsage,
     Period,
-    TieredAmount,
     TierError,
-    UsageTotals,
-    billable_quantity,
     parse_tiers,
     period_containing,
-    price_tiers,
+    price_usage,
     tiers_to_json,
 )
 from app.errors import AppError, Conflict, NotFound
 from app.repositories import usage as repo
-from app.repositories.usage import Meter, NewEvent, UsageEvent
+from app.repositories.usage import Meter, MeterMonthUsage, NewEvent, UsageEvent
 
 FUTURE_TOLERANCE = timedelta(minutes=5)
 MAX_AGE = timedelta(days=35)
@@ -162,9 +161,7 @@ def ingest_one(session: Session, user_id: int, item: EventInput, *, now: datetim
 class MeterEstimate:
     meter: Meter
     aggregation: Aggregation
-    totals: UsageTotals
-    quantity: int
-    amount: TieredAmount
+    charge: MeterCharge
 
 
 @dataclass(frozen=True)
@@ -174,36 +171,63 @@ class UsageEstimate:
     meters: list[MeterEstimate]
 
 
-def price_meter(meter: Meter, totals: UsageTotals) -> tuple[int, TieredAmount]:
-    """(billable quantity, tiered amount) of a meter's usage. Used by the estimate and by the
-    invoice run, so the estimate is exactly what the invoice will say for the same events."""
+def price_meter(meter: Meter, months: list[MonthUsage]) -> MeterCharge:
+    """A meter's usage priced month by month with its tiers (app.domain.tiers.price_usage).
+    Used by the estimate and by the invoice run, so the estimate is exactly what the invoice
+    will say for the same events."""
     aggregation: Aggregation = meter.aggregation  # type: ignore[assignment]
-    quantity = billable_quantity(aggregation, totals)
     try:
-        amount = price_tiers(parse_tiers(meter.tiers), quantity)
+        tiers = parse_tiers(meter.tiers)
     except TierError as exc:  # stored tiers are validated on write; this is a data error
         raise AppError("meter_tiers_invalid", f"Meter {meter.key}: {exc.message}", status=500) from exc
-    return quantity, amount
+    try:
+        return price_usage(tiers, aggregation, months)
+    except TierError as exc:
+        raise AppError(exc.code, f"Meter {meter.key}: {exc.message}", status=500) from exc
+
+
+def months_with_billed(
+    session: Session, user_id: int, usage: list[MeterMonthUsage], *, exclude_invoice_id: int | None
+) -> dict[int, list[MonthUsage]]:
+    """Per meter, its months of `usage` together with what earlier invoices already billed for
+    each of those months (only late events have any)."""
+    billed = repo.billed_usage(
+        session,
+        user_id,
+        meter_ids=sorted({u.meter_id for u in usage}),
+        periods=sorted({u.period for u in usage}),
+        exclude_invoice_id=exclude_invoice_id,
+    )
+    by_meter: dict[int, list[MonthUsage]] = {}
+    for u in usage:
+        months = by_meter.setdefault(u.meter_id, [])
+        if (u.meter_id, u.period) in billed:
+            months.append(MonthUsage(u.period, u.totals, billed[(u.meter_id, u.period)]))
+        else:
+            months.append(MonthUsage(u.period, u.totals))
+    return by_meter
 
 
 def current_usage(session: Session, user_id: int, *, now: datetime) -> UsageEstimate:
     """The current calendar month (UTC): usage per meter and the charge the tiers give it.
 
-    Counts every event the next invoice will contain: this month's, plus late events from an
-    already billed month (they're billed with this one). Every active meter is listed, with
-    zero usage if the customer hasn't used it; an inactive meter only if it has usage."""
+    Counts every event the next invoice will contain: this month's, plus late or carried
+    forward events from earlier months, each month priced on its own the way the invoice will
+    price it. Every active meter is listed, with zero usage if the customer hasn't used it; an
+    inactive meter only if it has usage."""
     period = period_containing(now)
-    usage = {u.meter_id: u.totals for u in repo.unbilled_usage(session, user_id, before=period.end)}
+    usage = months_with_billed(
+        session, user_id, repo.unbilled_usage(session, user_id, before=period.end), exclude_invoice_id=None
+    )
     meters = {m.id: m for m in repo.active_meters(session)}
     missing = [mid for mid in usage if mid not in meters]
     meters.update(repo.meters_by_id(session, missing) if missing else {})
 
     estimates: list[MeterEstimate] = []
     for meter in sorted(meters.values(), key=lambda m: m.key):
-        totals = usage.get(meter.id, UsageTotals())
-        quantity, amount = price_meter(meter, totals)
-        estimates.append(MeterEstimate(meter, meter.aggregation, totals, quantity, amount))  # type: ignore[arg-type]
-    return UsageEstimate(period, sum(e.amount.amount_cents for e in estimates), estimates)
+        charge = price_meter(meter, usage.get(meter.id, []))
+        estimates.append(MeterEstimate(meter, meter.aggregation, charge))  # type: ignore[arg-type]
+    return UsageEstimate(period, sum(e.charge.amount_cents for e in estimates), estimates)
 
 
 # ---------------------------------------------------------------- admin: meters
@@ -234,8 +258,19 @@ def _valid_tiers(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _check_product(session: Session, product_id: int) -> None:
-    if not repo.product_exists(session, product_id):
+    """The product must exist and deliver nothing on payment: an invoice order's items point at
+    the meter's product, and paying an order fulfils what its products deliver, so a product
+    with license keys or a download would hand them out for paying a usage bill."""
+    delivery = repo.product_delivery(session, product_id)
+    if delivery is None:
         raise AppError("product_not_found", "Product not found", field="product_id", status=422)
+    if delivery.delivers_license_key or delivery.download_url:
+        raise AppError(
+            "product_not_meterable",
+            "A meter's product can't deliver license keys or a download: paying a usage invoice would deliver them",
+            field="product_id",
+            status=422,
+        )
 
 
 def get_meter(session: Session, meter_id: int) -> Meter:

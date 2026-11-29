@@ -123,6 +123,45 @@ def test_unknown_product_is_422(client: TestClient, admin: int) -> None:
     )
 
 
+@pytest.fixture
+def license_product(db: Session) -> int:
+    return make_product(db, name="Acme Desktop", license=True)[0]
+
+
+@pytest.fixture
+def download_product(db: Session) -> int:
+    product_id = make_product(db, name="Acme Installer")[0]
+    db.execute(
+        text("UPDATE products SET download_url = 'https://dl.example/acme.dmg' WHERE id = :id"), {"id": product_id}
+    )
+    return product_id
+
+
+@pytest.mark.parametrize("which", ["license_product", "download_product"])
+def test_product_that_delivers_something_is_not_meterable(
+    client: TestClient, db: Session, admin: int, request: pytest.FixtureRequest, which: str
+) -> None:
+    """Paying a usage invoice fulfils its items' products: a product with license keys or a
+    download would hand them out for paying a usage bill."""
+    product_id = request.getfixturevalue(which)
+    res = client.post(API, json=new_meter(product_id))
+    assert res.status_code == 422
+    assert (res.json()["error"]["code"], res.json()["error"]["field"]) == ("product_not_meterable", "product_id")
+    assert db.execute(text("SELECT count(*) FROM meters")).scalar_one() == 0
+
+
+@pytest.mark.parametrize("which", ["license_product", "download_product"])
+def test_meter_cannot_be_moved_to_a_product_that_delivers_something(
+    client: TestClient, db: Session, admin: int, product: int, request: pytest.FixtureRequest, which: str
+) -> None:
+    meter = client.post(API, json=new_meter(product)).json()
+    res = client.patch(f"{API}/{meter['id']}", json={"product_id": request.getfixturevalue(which)})
+    assert res.status_code == 422
+    assert res.json()["error"]["code"] == "product_not_meterable"
+    assert client.get(f"{API}/{meter['id']}").json()["product_id"] == product
+    assert audit_actions(db, meter["id"]) == ["meter.create"]
+
+
 def test_update(client: TestClient, db: Session, admin: int, product: int) -> None:
     meter = client.post(API, json=new_meter(product)).json()
     res = client.patch(

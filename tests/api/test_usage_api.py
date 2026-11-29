@@ -155,7 +155,14 @@ def test_account_usage(client: TestClient, db: Session, user: int, meter: int, c
     assert m["product_name"] == "Acme API"
     assert m["estimated_cents"] == 9000 * 2 + 2345
     assert m["tiers"] == STANDARD_TIERS
-    assert [b["units"] for b in m["breakdown"]] == [1000, 9000, 2345]
+    (month,) = m["months"]
+    assert (month["period"], month["events"], month["already_billed"], month["quantity"]) == (
+        out["period"],
+        1,
+        0,
+        12_345,
+    )
+    assert [b["units"] for b in month["tiers"]] == [1000, 9000, 2345]
     assert out["estimated_cents"] == 20_345
 
 

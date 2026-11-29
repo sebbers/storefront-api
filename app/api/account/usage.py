@@ -6,7 +6,7 @@ from app.auth.deps import User
 from app.clock import ClockDep
 from app.deps import DB
 from app.schemas.common import ErrorResponse
-from app.schemas.usage import AccountUsageOut, MeterUsageOut, TierChargeOut, TierOut
+from app.schemas.usage import AccountUsageOut, MeterUsageOut, TierOut, UsageMonthOut
 from app.services import usage as service
 
 router = APIRouter(prefix="/account/usage", tags=["account", "usage"])
@@ -36,11 +36,11 @@ def get_usage(db: DB, user: User, clock: ClockDep) -> AccountUsageOut:
                 product_name=m.meter.product_name,
                 unit=m.meter.unit,
                 aggregation=m.aggregation,
-                quantity=m.quantity,
-                events=m.totals.events,
-                estimated_cents=m.amount.amount_cents,
-                tiers=[TierOut(up_to=c.up_to, unit_cents=c.unit_cents) for c in m.amount.tiers],
-                breakdown=[TierChargeOut.model_validate(c) for c in m.amount.detail_json()],
+                quantity=m.charge.quantity,
+                events=m.charge.events,
+                estimated_cents=m.charge.amount_cents,
+                tiers=[TierOut.model_validate(t) for t in m.meter.tiers],
+                months=[UsageMonthOut.model_validate(month) for month in m.charge.detail_json()],
             )
             for m in est.meters
         ],

@@ -5,7 +5,8 @@
   however many workers) the scheduler fires.
 - invoice_run: run app.services.invoicing.run for the period. The run is idempotent, so a
   retried job (a crash, an expired lease) bills nothing twice. Provider errors leave those
-  invoices for a retry: the job raises at the end so the queue reruns it with backoff.
+  invoices for a retry, and a customer whose invoice failed to build doesn't stop the others:
+  the job raises at the end so the queue reruns it with backoff.
 - order.paid: mark the order's usage invoice paid, whichever path paid the order.
 """
 
@@ -30,7 +31,7 @@ def schedule_invoice_run(session: Session, payload: dict[str, Any], clock: Clock
 def invoice_run(session: Session, payload: dict[str, Any], clock: Clock) -> None:
     summary = invoicing.run(session, get_provider(), period=parse_period(str(payload["period"])), now=clock.now())
     if summary.errors:
-        raise RuntimeError(f"invoice run {summary.period}: {summary.errors} charge(s) hit provider errors; retrying")
+        raise RuntimeError(f"invoice run {summary.period}: {summary.errors} invoice(s) or charge(s) failed; retrying")
 
 
 @on("order.paid")

@@ -14,7 +14,7 @@ from sqlalchemy import Connection, Row, text
 from sqlalchemy.orm import Session
 
 from app.db import execute_count
-from app.domain.tiers import UsageTotals
+from app.domain.tiers import Period, UsageTotals, parse_period, period_containing
 
 # ---------------------------------------------------------------- meters
 
@@ -55,8 +55,23 @@ def _meter(r: Row[Any]) -> Meter:
     )
 
 
-def product_exists(session: Session, product_id: int) -> bool:
-    return session.execute(text("SELECT 1 FROM products WHERE id = :id"), {"id": product_id}).first() is not None
+@dataclass(frozen=True)
+class ProductDelivery:
+    """What paying for the product delivers, read from products (fulfilment reads the same
+    columns when an order is paid)."""
+
+    delivers_license_key: bool
+    download_url: str | None
+
+
+def product_delivery(session: Session, product_id: int) -> ProductDelivery | None:
+    """None if the product doesn't exist."""
+    row = session.execute(
+        text("SELECT delivers_license_key, download_url FROM products WHERE id = :id"), {"id": product_id}
+    ).one_or_none()
+    if row is None:
+        return None
+    return ProductDelivery(bool(row.delivers_license_key), row.download_url)
 
 
 def insert_meter(
@@ -251,26 +266,81 @@ def insert_events(session: Session, user_id: int, events: list[NewEvent]) -> set
 
 
 @dataclass(frozen=True)
-class MeterUsage:
+class MeterMonthUsage:
+    """One meter's events in one calendar month (UTC), summarised."""
+
     meter_id: int
+    period: Period
     totals: UsageTotals
 
 
-def unbilled_usage(session: Session, user_id: int, *, before: datetime) -> list[MeterUsage]:
-    """Per meter, the user's not-yet-invoiced events that occurred before `before`."""
+# Postgres: the calendar month (UTC) of an event, as a timestamptz.
+_MONTH = "date_trunc('month', occurred_at, 'UTC')"
+
+
+def _month_usage(rows: Any) -> list[MeterMonthUsage]:
+    return [
+        MeterMonthUsage(r.meter_id, period_containing(r.month), UsageTotals(int(r.total), int(r.peak), int(r.events)))
+        for r in rows
+    ]
+
+
+def unbilled_usage(session: Session, user_id: int, *, before: datetime) -> list[MeterMonthUsage]:
+    """Per meter and month, the user's not-yet-invoiced events that occurred before `before`
+    (the partial index usage_events_unbilled_idx)."""
     rows = session.execute(
         text(
-            """
-            SELECT meter_id, sum(quantity) AS total, max(quantity) AS peak, count(*) AS events
+            f"""
+            SELECT meter_id, {_MONTH} AS month,
+                   sum(quantity) AS total, max(quantity) AS peak, count(*) AS events
               FROM usage_events
              WHERE user_id = :uid AND invoice_id IS NULL AND occurred_at < :before
-             GROUP BY meter_id
-             ORDER BY meter_id
+             GROUP BY meter_id, month
+             ORDER BY meter_id, month
             """
         ),
         {"uid": user_id, "before": before},
     ).all()
-    return [MeterUsage(r.meter_id, UsageTotals(int(r.total), int(r.peak), int(r.events))) for r in rows]
+    return _month_usage(rows)
+
+
+def billed_usage(
+    session: Session, user_id: int, *, meter_ids: list[int], periods: list[Period], exclude_invoice_id: int | None
+) -> dict[tuple[int, Period], UsageTotals]:
+    """Per (meter, month), what the user's earlier invoices already billed for that month.
+
+    Read from the invoice lines' per-month breakdown (tier_detail), written in the same
+    transaction that attached the events, rather than from usage_events: invoices are found
+    through UNIQUE (user_id, period_start, period_end) and lines through UNIQUE (invoice_id,
+    meter_id), so this costs a few rows per invoice instead of a scan of the user's events."""
+    if not meter_ids or not periods:
+        return {}
+    rows = session.execute(
+        text(
+            """
+            SELECT l.meter_id, m->>'period' AS period,
+                   sum(CAST(m->>'total' AS bigint)) AS total, max(CAST(m->>'peak' AS bigint)) AS peak,
+                   sum(CAST(m->>'events' AS bigint)) AS events
+              FROM invoices i
+              JOIN invoice_lines l ON l.invoice_id = i.id
+             CROSS JOIN LATERAL jsonb_array_elements(l.tier_detail) AS m
+             WHERE i.user_id = :uid
+               AND (CAST(:exclude AS bigint) IS NULL OR i.id <> :exclude)
+               AND l.meter_id = ANY(:meters)
+               AND m->>'period' = ANY(:periods)
+             GROUP BY l.meter_id, m->>'period'
+            """
+        ),
+        {
+            "uid": user_id,
+            "exclude": exclude_invoice_id,
+            "meters": meter_ids,
+            "periods": [p.label() for p in periods],
+        },
+    ).all()
+    return {
+        (int(r.meter_id), parse_period(r.period)): UsageTotals(int(r.total), int(r.peak), int(r.events)) for r in rows
+    }
 
 
 def meters_by_id(session: Session, ids: list[int]) -> dict[int, Meter]:
@@ -357,32 +427,43 @@ def lock_or_create_invoice(
     return _invoice(row), created is not None
 
 
-def attach_events(session: Session, invoice_id: int, user_id: int, *, before: datetime) -> int:
-    """Claim every unbilled event of the user that occurred before `before` (the period's
-    events plus late arrivals from closed periods) for this invoice. `invoice_id IS NULL`
-    means an event is attached to exactly one invoice, whatever runs concurrently."""
-    return execute_count(
-        session,
-        text(
-            "UPDATE usage_events SET invoice_id = :inv"
-            " WHERE user_id = :uid AND invoice_id IS NULL AND occurred_at < :before"
-        ),
-        {"inv": invoice_id, "uid": user_id, "before": before},
+def lock_user_billing(session: Session, user_id: int) -> None:
+    """Transaction-scoped advisory lock: one invoice is built for a user at a time, whatever
+    the period. Pricing a late event reads what earlier invoices billed for its month, so two
+    periods' runs for the same user must not price concurrently."""
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended('invoice-build:' || CAST(:uid AS text), 0))"),
+        {"uid": user_id},
     )
 
 
-def invoice_usage(session: Session, invoice_id: int) -> list[MeterUsage]:
+def claim_events(session: Session, invoice_id: int, user_id: int, *, before: datetime) -> list[MeterMonthUsage]:
+    """Attach every unbilled event of the user that occurred before `before` (the period's
+    events plus late arrivals and carried-forward events from earlier months) to this invoice,
+    and return them summarised per meter and calendar month (UTC).
+
+    One statement: the UPDATE finds its rows through the partial index on unbilled events, and
+    the aggregate reads only the rows it claimed, never usage_events by invoice_id (which has
+    no index). `invoice_id IS NULL` means an event is attached to exactly one invoice,
+    whatever runs concurrently."""
     rows = session.execute(
         text(
-            """
-            SELECT meter_id, sum(quantity) AS total, max(quantity) AS peak, count(*) AS events
-              FROM usage_events WHERE invoice_id = :inv
-             GROUP BY meter_id ORDER BY meter_id
+            f"""
+            WITH claimed AS (
+                UPDATE usage_events SET invoice_id = :inv
+                 WHERE user_id = :uid AND invoice_id IS NULL AND occurred_at < :before
+                RETURNING meter_id, quantity, occurred_at
+            )
+            SELECT meter_id, {_MONTH} AS month,
+                   sum(quantity) AS total, max(quantity) AS peak, count(*) AS events
+              FROM claimed
+             GROUP BY meter_id, month
+             ORDER BY meter_id, month
             """
         ),
-        {"inv": invoice_id},
+        {"inv": invoice_id, "uid": user_id, "before": before},
     ).all()
-    return [MeterUsage(r.meter_id, UsageTotals(int(r.total), int(r.peak), int(r.events))) for r in rows]
+    return _month_usage(rows)
 
 
 def insert_line(
@@ -558,14 +639,16 @@ class InvoiceLine:
     events_count: int
 
 
+def _events_in(tier_detail: list[dict[str, Any]]) -> int:
+    return sum(int(m.get("events", 0)) for m in tier_detail)
+
+
 def invoice_lines(session: Session, invoice_id: int) -> list[InvoiceLine]:
     rows = session.execute(
         text(
             """
             SELECT l.id, l.meter_id, m.key AS meter_key, m.name AS meter_name, m.unit, l.quantity,
-                   l.amount_cents, l.tier_detail,
-                   (SELECT count(*) FROM usage_events e
-                     WHERE e.invoice_id = l.invoice_id AND e.meter_id = l.meter_id) AS events_count
+                   l.amount_cents, l.tier_detail
               FROM invoice_lines l JOIN meters m ON m.id = l.meter_id
              WHERE l.invoice_id = :inv
              ORDER BY l.id
@@ -583,18 +666,12 @@ def invoice_lines(session: Session, invoice_id: int) -> list[InvoiceLine]:
             quantity=int(r.quantity),
             amount_cents=int(r.amount_cents),
             tier_detail=list(r.tier_detail),
-            events_count=int(r.events_count),
+            # Stored on the line when it was built from the claimed events: no scan of
+            # usage_events by invoice_id (unindexed).
+            events_count=_events_in(list(r.tier_detail)),
         )
         for r in rows
     ]
-
-
-def invoice_events_count(session: Session, invoice_id: int) -> int:
-    return int(
-        session.execute(
-            text("SELECT count(*) FROM usage_events WHERE invoice_id = :inv"), {"inv": invoice_id}
-        ).scalar_one()
-    )
 
 
 # ---------------------------------------------------------------- invoice orders

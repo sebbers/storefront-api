@@ -145,7 +145,14 @@ def test_detail(
         20_000,
         2,
     )
-    assert [t["units"] for t in line["tier_detail"]] == [1000, 9000, 2000]
+    (month,) = line["tier_detail"]
+    assert (month["period"], month["events"], month["quantity"], month["amount_cents"]) == (
+        str(last_month),
+        2,
+        12_000,
+        20_000,
+    )
+    assert [t["units"] for t in month["tiers"]] == [1000, 9000, 2000]
     assert d["order"]["status"] == "paid"
     assert d["order"]["total_cents"] == 20_000
     assert [p["status"] for p in d["order"]["payments"]] == ["succeeded"]

@@ -98,8 +98,18 @@ def test_run_invoices_usage_and_charges_the_default_card(
 
     (line,) = lines_of(db, invoice.id)
     assert (line.meter_id, line.quantity, line.amount_cents) == (api_meter, 12_345, 20_345)
-    assert [t["units"] for t in line.tier_detail] == [1000, 9000, 2345]
-    assert line.tier_detail[1] == {
+    (month,) = line.tier_detail
+    assert {k: v for k, v in month.items() if k != "tiers"} == {
+        "period": "2026-10",
+        "events": 2,
+        "total": 12_345,
+        "peak": 10_000,
+        "already_billed": 0,
+        "quantity": 12_345,
+        "amount_cents": 20_345,
+    }
+    assert [t["units"] for t in month["tiers"]] == [1000, 9000, 2345]
+    assert month["tiers"][1] == {
         "from_unit": 1001,
         "up_to": 10_000,
         "unit_cents": 2,
@@ -349,6 +359,14 @@ def test_late_events_are_billed_in_the_next_run(db: Session, fake: FakeProvider,
     assert october_again.id == october.id
     (line,) = lines_of(db, november.id)
     assert line.quantity == 3500  # November's 500 plus October's late 3000
+    # Each month priced with its own tiers: October's free 1000 went on October's invoice, so
+    # the late 3000 cost 2c each; November's 500 are inside November's free tier. One month's
+    # tiers over 3500 calls would give 5000c.
+    assert line.amount_cents == 3000 * 2
+    assert [(m["period"], m["already_billed"], m["quantity"], m["amount_cents"]) for m in line.tier_detail] == [
+        ("2026-10", 5000, 3000, 6000),
+        ("2026-11", 0, 500, 0),
+    ]
     assert db.execute(text("SELECT invoice_id FROM usage_events WHERE id = :e"), {"e": late}).scalar() == november.id
 
 
@@ -494,8 +512,195 @@ def test_invoice_run_job_raises_on_provider_errors_so_the_queue_retries(
     monkeypatch.setattr(handlers, "get_provider", lambda: fake)
     add_card(db, user)
     add_event(db, user, api_meter, 5000, oct_day(10))
-    with pytest.raises(RuntimeError, match="provider errors"):
+    with pytest.raises(RuntimeError, match="failed; retrying"):
         handlers.invoice_run(db, {"period": "2026-10"}, FrozenClock(AFTER_OCT))
     assert invoices_of(db, user)[0].status == "open"  # built and committed; the retry charges it
     handlers.invoice_run(db, {"period": "2026-10"}, FrozenClock(AFTER_OCT))
     assert invoices_of(db, user)[0].status == "paid"
+
+
+# ---------------------------------------------------------------- months priced separately
+
+
+def nov_day(day: int) -> datetime:
+    return datetime(2026, 11, day, 12, tzinfo=UTC)
+
+
+def test_carried_forward_usage_gets_its_own_months_free_tier(
+    db: Session, fake: FakeProvider, user: int, api_meter: int
+) -> None:
+    """October: 1010 calls = 20c, below the card minimum, carried forward. November: 1030
+    calls = 60c. Each month has its own 1000 free calls: 20c + 60c = 80c, not 2040 calls
+    priced as one month (2080c)."""
+    add_card(db, user)
+    add_event(db, user, api_meter, 1010, oct_day(15))
+    assert run(db, fake).carried_forward == 1
+
+    add_event(db, user, api_meter, 1030, nov_day(15))
+    run(db, fake, NOV, AFTER_NOV)
+    (invoice,) = invoices_of(db, user)
+    (line,) = lines_of(db, invoice.id)
+    assert (line.quantity, line.amount_cents) == (2040, 80)
+    assert [(m["period"], m["quantity"], m["amount_cents"]) for m in line.tier_detail] == [
+        ("2026-10", 1010, 20),
+        ("2026-11", 1030, 60),
+    ]
+    assert (invoice.subtotal_cents, invoice.status) == (80, "paid")
+    assert items_of(db, invoice.order_id)[0].unit_amount_cents == 80
+
+
+def test_late_events_straddling_a_tier_boundary_continue_where_the_month_left_off(
+    db: Session, fake: FakeProvider, user: int, api_meter: int
+) -> None:
+    add_card(db, user)
+    add_event(db, user, api_meter, 9500, oct_day(3))  # October: 8500 x 2c = 17000c
+    run(db, fake)
+    add_event(db, user, api_meter, 1000, oct_day(31, 22))  # late: 500 at 2c, then 500 at 1c
+    run(db, fake, NOV, AFTER_NOV)
+    november = invoices_of(db, user)[1]
+    (line,) = lines_of(db, november.id)
+    assert line.amount_cents == 500 * 2 + 500 * 1
+    (october_part,) = line.tier_detail
+    assert [t["units"] for t in october_part["tiers"]] == [0, 500, 500]
+
+
+def test_late_max_report_is_compared_with_its_own_months_peak(db: Session, fake: FakeProvider, user: int) -> None:
+    add_card(db, user)
+    seats = make_meter(
+        db,
+        key="seats.late",
+        name="Seats",
+        unit="seat",
+        aggregation="max",
+        tiers=[{"up_to": 5, "unit_cents": 1000}, {"up_to": None, "unit_cents": 500}],
+    )
+    add_event(db, user, seats, 12, oct_day(9))  # October billed for 12 seats
+    run(db, fake)
+    add_event(db, user, seats, 8, oct_day(30))  # late, below October's billed peak: free
+    add_event(db, user, seats, 14, oct_day(31))  # late, above it: 2 more seats at 500c
+    add_event(db, user, seats, 3, nov_day(10))  # November's own peak: 3 x 1000c
+    run(db, fake, NOV, AFTER_NOV)
+    (line,) = lines_of(db, invoices_of(db, user)[1].id)
+    assert line.amount_cents == 2 * 500 + 3 * 1000
+    assert [(m["period"], m["already_billed"], m["quantity"]) for m in line.tier_detail] == [
+        ("2026-10", 12, 2),
+        ("2026-11", 0, 3),
+    ]
+
+
+def test_estimate_prices_late_events_like_the_next_invoice(
+    db: Session, fake: FakeProvider, user: int, api_meter: int
+) -> None:
+    from app.services import usage as usage_service
+
+    add_card(db, user)
+    add_event(db, user, api_meter, 5000, oct_day(10))
+    run(db, fake)
+    add_event(db, user, api_meter, 3000, oct_day(31, 23))  # late
+    add_event(db, user, api_meter, 500, nov_day(5))
+    est = usage_service.current_usage(db, user, now=nov_day(20))
+    (m,) = [m for m in est.meters if m.meter.id == api_meter]
+    assert (m.charge.quantity, m.charge.amount_cents) == (3500, 6000)
+
+    run(db, fake, NOV, AFTER_NOV)
+    (line,) = lines_of(db, invoices_of(db, user)[1].id)
+    assert (line.quantity, line.amount_cents) == (m.charge.quantity, m.charge.amount_cents)
+
+
+def test_invoice_build_reads_events_only_through_the_claim(
+    db: Session, fake: FakeProvider, user: int, api_meter: int
+) -> None:
+    """usage_events has no index on invoice_id: building an invoice and showing it must not
+    look events up by invoice_id (a full scan per customer). The claim (an UPDATE using the
+    partial index on unbilled events) returns the aggregates itself."""
+    from sqlalchemy import event
+
+    add_card(db, user)
+    add_event(db, user, api_meter, 5000, oct_day(10))
+    add_event(db, user, api_meter, 50, oct_day(11))
+    statements: list[str] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(" ".join(statement.split()))
+
+    bind = db.connection()
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        invoicing.build_invoice(db, user, period=OCT, now=AFTER_OCT)
+        detail = invoicing.invoice_detail(db, invoices_of(db, user)[0].id)
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)
+    touching = [s for s in statements if "usage_events" in s]
+    assert len(touching) == 1 and touching[0].startswith("WITH claimed AS ( UPDATE usage_events")
+    assert detail.events_count == 2
+    assert [ln.events_count for ln in detail.lines] == [2]
+
+
+# ---------------------------------------------------------------- one customer's failure
+
+
+def bad_billing_address(db: Session, user_id: int) -> None:
+    """An old snapshot that no longer validates as an Address."""
+    db.execute(
+        text(
+            "INSERT INTO orders (user_id, kind, status, subtotal_cents, total_cents, billing_address)"
+            " VALUES (:u, 'checkout', 'canceled', 0, 0, CAST(:a AS jsonb))"
+        ),
+        {"u": user_id, "a": json.dumps({"line1": 42, "country": None})},
+    )
+
+
+def test_one_customers_bad_data_does_not_stop_the_run(db: Session, fake: FakeProvider, api_meter: int) -> None:
+    broken = make_user(db, email="broken@example.com")
+    healthy = make_user(db, email="healthy@example.com")
+    assert broken < healthy  # the run visits the broken customer first
+    for uid, pm in ((broken, "pm_card_visa"), (healthy, "pm_card_mastercard")):
+        add_card(db, uid, pm)
+        add_event(db, uid, api_meter, 5000, oct_day(10))
+    bad_billing_address(db, broken)
+
+    summary = run(db, fake)
+
+    assert (summary.customers, summary.errors, summary.invoices_created, summary.charged) == (2, 1, 1, 1)
+    assert invoices_of(db, broken) == []  # rolled back: nothing billed or attached
+    assert (
+        db.execute(
+            text("SELECT count(*) FROM usage_events WHERE user_id = :u AND invoice_id IS NULL"), {"u": broken}
+        ).scalar_one()
+        == 1
+    )
+    (invoice,) = invoices_of(db, healthy)
+    assert invoice.status == "paid"
+    assert fake.count("charge") == 1
+
+
+def test_an_unexpected_error_recording_one_charge_does_not_stop_the_others(
+    db: Session, fake: FakeProvider, api_meter: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = make_user(db, email="first@example.com")
+    second = make_user(db, email="second@example.com")
+    for uid, pm in ((first, "pm_card_visa"), (second, "pm_card_mastercard")):
+        add_card(db, uid, pm)
+        add_event(db, uid, api_meter, 5000, oct_day(10))
+
+    real = invoicing.record_charge
+    calls: list[int] = []
+
+    def flaky(session: Session, provider: Any, invoice: Any, order: Any, result: Any, *, now: datetime) -> Any:
+        calls.append(invoice.user_id)
+        if invoice.user_id == first:
+            raise RuntimeError("bug while recording")
+        return real(session, provider, invoice, order, result, now=now)
+
+    monkeypatch.setattr(invoicing, "record_charge", flaky)
+    summary = run(db, fake)
+    assert (summary.invoices_created, summary.errors, summary.charged) == (2, 1, 1)
+    assert calls == [first, second]
+    assert invoices_of(db, first)[0].status == "open"
+    assert invoices_of(db, second)[0].status == "paid"
+
+    monkeypatch.setattr(invoicing, "record_charge", real)
+    again = run(db, fake)  # replays the first customer's charge with the same key, records it
+    assert (again.charged, again.errors) == (1, 0)
+    assert invoices_of(db, first)[0].status == "paid"
+    assert fake.count("charge") == 2  # one per customer, never a second for the same order

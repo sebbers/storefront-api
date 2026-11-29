@@ -22,7 +22,7 @@ from app.schemas.usage import (
     InvoiceRunOut,
     InvoiceStatus,
     InvoiceSummaryOut,
-    TierChargeOut,
+    UsageMonthOut,
 )
 from app.services import invoicing as service
 
@@ -132,7 +132,7 @@ def get_invoice(invoice_id: int, db: DB) -> InvoiceDetailOut:
                 quantity=ln.quantity,
                 amount_cents=ln.amount_cents,
                 events_count=ln.events_count,
-                tier_detail=[TierChargeOut.model_validate(t) for t in ln.tier_detail],
+                tier_detail=[UsageMonthOut.model_validate(m) for m in ln.tier_detail],
             )
             for ln in d.lines
         ],

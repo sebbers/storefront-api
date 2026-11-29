@@ -89,17 +89,34 @@ class TierChargeOut(BaseModel):
     amount_cents: int
 
 
+class UsageMonthOut(BaseModel):
+    """One calendar month (UTC) of a meter's usage, priced with the meter's tiers on its own.
+    Usually the billing period itself; earlier months appear for late events and for totals
+    too small to charge that were carried forward."""
+
+    period: str = Field(examples=["2026-10"])
+    events: int
+    total: int = Field(description="Sum of the events' quantities")
+    peak: int = Field(description="Largest single quantity")
+    already_billed: int = Field(
+        description="Billable quantity of this month already on earlier invoices (late events are priced after it)"
+    )
+    quantity: int = Field(description="Billable units these events add to the month")
+    amount_cents: int
+    tiers: list[TierChargeOut]
+
+
 class MeterUsageOut(BaseModel):
     meter_key: str
     meter_name: str
     product_name: str
     unit: str
     aggregation: Aggregation
-    quantity: int = Field(description="Billable quantity so far (the meter's aggregation over the events)")
+    quantity: int = Field(description="Billable quantity so far (the meter's aggregation, month by month)")
     events: int
     estimated_cents: int
     tiers: list[TierOut]
-    breakdown: list[TierChargeOut]
+    months: list[UsageMonthOut] = Field(description="Per calendar month of the events, oldest first")
 
 
 class AccountUsageOut(BaseModel):
@@ -181,7 +198,9 @@ class InvoiceRunOut(BaseModel):
     charged: int
     payment_failed: int
     processing: int = Field(description="Charges the provider is still processing; its webhook finishes them")
-    errors: int = Field(description="Provider errors; those invoices are retried by the next run")
+    errors: int = Field(
+        description="Customers or charges that failed (provider or unexpected errors); the next run retries them"
+    )
 
 
 class InvoiceSummaryOut(BaseModel):
@@ -209,7 +228,7 @@ class InvoiceLineOut(BaseModel):
     quantity: int
     amount_cents: int
     events_count: int
-    tier_detail: list[TierChargeOut]
+    tier_detail: list[UsageMonthOut] = Field(description="Per calendar month of the billed events, oldest first")
 
 
 class InvoicePaymentOut(BaseModel):

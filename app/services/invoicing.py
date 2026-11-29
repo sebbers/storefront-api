@@ -8,9 +8,11 @@ per customer per period and charges it once. Per customer:
    period_end) DO NOTHING and lock it. If it already existed and was finalized, stop: a run
    already billed this customer for the period. Otherwise attach the unbilled events
    (`UPDATE usage_events SET invoice_id ... WHERE invoice_id IS NULL AND occurred_at <
-   period_end`: the period's events plus late ones from earlier, already billed periods),
-   aggregate them per meter, price each meter with its tiers and insert invoice_lines with
-   the tier breakdown. A zero subtotal finalizes the invoice as paid with no charge.
+   period_end`: the period's events plus late or carried-forward ones from earlier months),
+   aggregate them per meter AND calendar month, price each month with the meter's tiers on
+   its own (a late event after what its month already billed), and insert one invoice_line
+   per meter: the sum of its months, with each month's tier breakdown. A zero subtotal
+   finalizes the invoice as paid with no charge.
    Otherwise create an order (kind 'invoice', one 'usage' item per line, tax from the
    customer's latest billing address), link it, mark the invoice open. COMMIT.
 2. Outside any transaction (`charge_invoice`): charge the default saved card off-session
@@ -28,6 +30,9 @@ recorded. An invoice whose charge failed has a payment row and is not charged ag
 run (no retry schedule for invoices yet: see open questions in the decision record).
 
 The provider is never called while a transaction holds row locks.
+
+One customer's failure (bad data, a tax error, an unexpected exception) is logged and counted
+in `errors` and never stops the run for the customers after them.
 """
 
 from dataclasses import dataclass, fields
@@ -57,7 +62,7 @@ from app.repositories.orders import Order
 from app.repositories.usage import Invoice
 from app.schemas.common import Address
 from app.services import fulfilment, tax
-from app.services.usage import CURRENCY, price_meter
+from app.services.usage import CURRENCY, months_with_billed, price_meter
 
 log = structlog.get_logger()
 
@@ -104,7 +109,15 @@ def run(session: Session, provider: PaymentProvider, *, period: Period, now: dat
     session.commit()
     summary.customers = len(user_ids)
     for user_id in user_ids:
-        built = build_invoice(session, user_id, period=period, now=now)
+        try:
+            built = build_invoice(session, user_id, period=period, now=now)
+        except Exception:
+            # build_invoice rolled its transaction back: nothing of this customer's is
+            # billed or attached, and the next run tries them again.
+            session.rollback()
+            summary.errors += 1
+            log.exception("invoice.build_failed", user_id=user_id, period=str(period))
+            continue
         if built == "created":
             summary.invoices_created += 1
         elif built == "existing":
@@ -117,7 +130,16 @@ def run(session: Session, provider: PaymentProvider, *, period: Period, now: dat
     to_charge = repo.invoices_awaiting_charge(session, period_start=period.start, period_end=period.end)
     session.commit()
     for invoice_id in to_charge:
-        charged = charge_invoice(session, provider, invoice_id, now=now)
+        try:
+            charged = charge_invoice(session, provider, invoice_id, now=now)
+        except Exception:
+            # Not a provider error (those return "error"): a bug or bad data while recording.
+            # Whatever was written is rolled back; the invoice has no payment row, so the next
+            # run replays the same idempotency key and records the charge then.
+            session.rollback()
+            summary.errors += 1
+            log.exception("invoice.charge_failed", invoice_id=invoice_id, period=str(period))
+            continue
         if charged == "charged":
             summary.charged += 1
         elif charged == "payment_failed":
@@ -140,6 +162,7 @@ def _line_name(product_name: str, meter_name: str, quantity: int, unit: str) -> 
 def build_invoice(session: Session, user_id: int, *, period: Period, now: datetime) -> BuildOutcome:
     """One customer's invoice for the period, in one transaction (commits or rolls back)."""
     try:
+        repo.lock_user_billing(session, user_id)
         invoice, created = repo.lock_or_create_invoice(
             session, user_id, period_start=period.start, period_end=period.end
         )
@@ -149,31 +172,31 @@ def build_invoice(session: Session, user_id: int, *, period: Period, now: dateti
             session.commit()
             return "existing"
 
-        repo.attach_events(session, invoice.id, user_id, before=period.end)
-        usage = repo.invoice_usage(session, invoice.id)
-        meters = repo.meters_by_id(session, [u.meter_id for u in usage])
+        claimed = repo.claim_events(session, invoice.id, user_id, before=period.end)
+        usage = months_with_billed(session, user_id, claimed, exclude_invoice_id=invoice.id)
+        meters = repo.meters_by_id(session, sorted(usage))
 
         lines: list[PricedLine] = []
         subtotal = 0
-        for u in usage:
-            meter = meters[u.meter_id]
-            quantity, amount = price_meter(meter, u.totals)
+        for meter_id in sorted(usage):
+            meter = meters[meter_id]
+            charge = price_meter(meter, usage[meter_id])
             repo.insert_line(
                 session,
                 invoice.id,
                 meter_id=meter.id,
-                quantity=quantity,
-                amount_cents=amount.amount_cents,
-                tier_detail=amount.detail_json(),
+                quantity=charge.quantity,
+                amount_cents=charge.amount_cents,
+                tier_detail=charge.detail_json(),
             )
-            subtotal += amount.amount_cents
+            subtotal += charge.amount_cents
             lines.append(
                 PricedLine(
                     price_id=0,  # usage has no price row; order_items.price_id stays NULL
                     product_id=meter.product_id,
-                    product_name=_line_name(meter.product_name, meter.name, quantity, meter.unit),
+                    product_name=_line_name(meter.product_name, meter.name, charge.quantity, meter.unit),
                     price_kind="usage",
-                    unit_amount_cents=amount.amount_cents,
+                    unit_amount_cents=charge.amount_cents,
                     quantity=1,
                 )
             )
@@ -491,10 +514,11 @@ def invoice_detail(session: Session, invoice_id: int) -> InvoiceDetail:
         raise NotFound("invoice")
     order_id = summary.invoice.order_id
     order = orders_repo.get(session, order_id) if order_id is not None else None
+    lines = repo.invoice_lines(session, invoice_id)
     return InvoiceDetail(
         summary=summary,
-        lines=repo.invoice_lines(session, invoice_id),
-        events_count=repo.invoice_events_count(session, invoice_id),
+        lines=lines,
+        events_count=sum(line.events_count for line in lines),
         order=order,
         payments=payments_repo.for_order(session, order_id) if order_id is not None else [],
     )

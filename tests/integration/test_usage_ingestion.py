@@ -184,8 +184,9 @@ def test_current_usage_prices_this_month_with_the_tiers(db: Session, user: int, 
     est = service.current_usage(db, user, now=NOW)
     assert est.period.label() == "2026-11"
     (m,) = [m for m in est.meters if m.meter.id == meter]
-    assert (m.quantity, m.totals.events) == (2000, 2)
-    assert m.amount.amount_cents == 1000 * 2
+    assert (m.charge.quantity, m.charge.events) == (2000, 2)
+    assert m.charge.amount_cents == 1000 * 2
+    assert [month.period.label() for month in m.charge.months] == ["2026-11"]
     assert est.estimated_cents == 2000
 
 
@@ -195,7 +196,8 @@ def test_current_usage_lists_unused_active_meters_at_zero(db: Session, user: int
     est = service.current_usage(db, user, now=NOW)
     keys = {m.meter.key: m for m in est.meters}
     assert "inactive.meter" not in keys
-    assert (keys["unused.meter"].quantity, keys["unused.meter"].amount.amount_cents) == (0, 0)
+    unused = keys["unused.meter"].charge
+    assert (unused.quantity, unused.amount_cents, unused.months) == (0, 0, ())
 
 
 def test_current_usage_includes_unbilled_late_events_but_not_billed_ones(db: Session, user: int, meter: int) -> None:
@@ -210,7 +212,7 @@ def test_current_usage_includes_unbilled_late_events_but_not_billed_ones(db: Ses
     db.execute(text("UPDATE usage_events SET invoice_id = :i WHERE id = :e"), {"i": inv, "e": billed})
     est = service.current_usage(db, user, now=NOW)
     (m,) = [m for m in est.meters if m.meter.id == meter]
-    assert m.quantity == 2000
+    assert m.charge.quantity == 2000
 
 
 def test_current_usage_max_aggregation(db: Session, user: int) -> None:
@@ -218,4 +220,4 @@ def test_current_usage_max_aggregation(db: Session, user: int) -> None:
     for q in (3, 8, 5):
         add_event(db, user, seats, q, NOW - timedelta(days=1))
     (m,) = [m for m in service.current_usage(db, user, now=NOW).meters if m.meter.id == seats]
-    assert (m.quantity, m.amount.amount_cents) == (8, 4000)
+    assert (m.charge.quantity, m.charge.amount_cents) == (8, 4000)
