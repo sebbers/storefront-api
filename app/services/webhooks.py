@@ -15,6 +15,9 @@ setup_intent.succeeded completes a free-trial checkout, the card is saved to pay
 (the first one becomes the user's default) before the order is marked paid, so "order.paid"
 subscribers (subscriptions) find it. Its details come from the provider, fetched by
 `card_to_save` BEFORE the job locks anything: no provider call while holding row locks.
+
+Refunds: charge.refunded (each refund it lists) and refund events (charge.refund.updated,
+refund.created/updated/failed) are reconciled by services/refunds.reconcile.
 """
 
 from datetime import datetime
@@ -33,7 +36,7 @@ from app.payments.provider import CardDetails, PaymentProvider, WebhookEvent
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
 from app.repositories.payments import Payment, StoredEvent
-from app.services import fulfilment
+from app.services import fulfilment, refunds
 
 log = structlog.get_logger()
 
@@ -64,6 +67,8 @@ def receive(session: Session, *, provider: str, event: WebhookEvent) -> bool:
 
 
 SETUP_SUCCEEDED = "setup_intent.succeeded"
+# Events whose object is a refund (charge.refunded's object is the charge, handled apart).
+REFUND_EVENTS = frozenset({"charge.refund.updated", "refund.created", "refund.updated", "refund.failed"})
 
 
 def _payment_method_id(obj: dict[str, Any]) -> str | None:
@@ -128,7 +133,9 @@ def process(
     elif stored.type == SETUP_SUCCEEDED:
         note = _apply_setup_succeeded(session, obj, stored=stored, provider=payment_provider, card=card, now=now)
     elif stored.type == "charge.refunded":
-        _note_refund(session, obj, provider=payment_provider)
+        note = _apply_charge_refunded(session, obj, provider=payment_provider, now=now)
+    elif stored.type in REFUND_EVENTS:
+        note = refunds.reconcile(session, obj, provider=payment_provider, intent_id=None, now=now)
     else:
         log.info("webhook.ignored_type", type=stored.type)
     payments_repo.mark_event_processed(session, webhook_event_id, now=now, note=note)
@@ -411,10 +418,28 @@ def _move_order(session: Session, order: orders_repo.Order, event: order_state.O
     log.info("order.status", order_id=order.id, from_status=current, to_status=new_status)
 
 
+def _apply_charge_refunded(session: Session, charge: dict[str, Any], *, provider: str, now: datetime) -> str | None:
+    """charge.refunded: reconcile every refund the charge lists (refunds made in the dashboard
+    get rows of their own; ours are settled once). Newer API versions leave the list out of
+    the charge; then the refund.* events carry each refund, and this one is only noted."""
+    listed = (charge.get("refunds") or {}).get("data")
+    if not isinstance(listed, list):
+        _note_refund(session, charge, provider=provider)
+        return None
+    intent_id = charge.get("payment_intent")
+    intent = intent_id.get("id") if isinstance(intent_id, dict) else intent_id
+    notes = [
+        refunds.reconcile(session, r, provider=provider, intent_id=str(intent) if intent else None, now=now)
+        for r in listed
+        if isinstance(r, dict)
+    ]
+    found = [n for n in notes if n]
+    return "; ".join(found) if found else None
+
+
 def _note_refund(session: Session, charge: dict[str, Any], *, provider: str) -> None:
-    """charge.refunded: payments have no refunded status, so the payment row is unchanged; the
-    refunds track owns refund rows and the order's refund transitions. Here we only record that
-    the provider reported a refund, so it is visible in the audit trail."""
+    """A charge.refunded without its refund list: payments have no refunded status, so only
+    record that the provider reported a refund, visible in the audit trail."""
     intent_id = charge.get("payment_intent")
     payment = payments_repo.lock_by_provider_id(session, provider, str(intent_id)) if intent_id else None
     if payment is None:

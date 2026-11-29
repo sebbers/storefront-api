@@ -83,6 +83,11 @@ def insert(
     return _payment(row)
 
 
+def get(session: Session, payment_id: int) -> Payment | None:
+    row = session.execute(text(f"SELECT {_COLUMNS} FROM payments WHERE id = :id"), {"id": payment_id}).one_or_none()
+    return _payment(row) if row is not None else None
+
+
 def find_by_provider_id(session: Session, provider: str, provider_payment_id: str) -> Payment | None:
     row = session.execute(
         text(f"SELECT {_COLUMNS} FROM payments WHERE provider = :provider AND provider_payment_id = :pid"),

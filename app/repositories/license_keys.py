@@ -1,8 +1,9 @@
 """License key pool. SQL only.
 
 Claiming uses `FOR UPDATE SKIP LOCKED` (C3): two fulfilments racing for the last key don't
-block each other; one locks it, the other skips it and sees the pool as empty. The UNIQUE
-constraint on license_keys.order_item_id is the backstop.
+block each other; one locks it, the other skips it and sees the pool as empty. A key belongs
+to at most one item because order_item_id is a single column on the key's row, and `assign`
+only takes a key whose order_item_id is still NULL. One item of quantity N holds N keys.
 """
 
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from datetime import datetime
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+from app.db import execute_count
 
 
 @dataclass(frozen=True)
@@ -76,3 +79,19 @@ def admin_emails(session: Session) -> list[str]:
         str(e)
         for e in session.execute(text("SELECT email::text FROM users WHERE role = 'admin' ORDER BY id")).scalars()
     ]
+
+
+def revoke_for_order(session: Session, order_id: int, *, now: datetime) -> int:
+    """Revoke every key assigned to the order's items (a full refund). The key stays assigned
+    to its item, so it is never handed to anyone else. Returns how many were revoked."""
+    return execute_count(
+        session,
+        text(
+            """
+            UPDATE license_keys SET revoked_at = :now
+             WHERE revoked_at IS NULL
+               AND order_item_id IN (SELECT id FROM order_items WHERE order_id = :oid)
+            """
+        ),
+        {"now": now, "oid": order_id},
+    )
