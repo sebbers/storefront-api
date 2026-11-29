@@ -1,12 +1,19 @@
 """domain/tiers: graduated tier validation and math, and meter aggregation."""
 
+from datetime import UTC, datetime, timedelta, timezone
+
 import pytest
 
 from app.domain.tiers import (
+    Period,
     Tier,
     TierError,
+    UsageTotals,
     aggregate,
+    billable_quantity,
+    parse_period,
     parse_tiers,
+    period_containing,
     price_tiers,
     tiers_to_json,
 )
@@ -112,7 +119,7 @@ def test_unused_tiers_appear_with_zero_units() -> None:
     result = price_tiers(tiers(), 500)
     assert [c.units for c in result.tiers] == [500, 0, 0]
     assert result.detail_json()[1] == {
-        "from": 1001,
+        "from_unit": 1001,
         "up_to": 10_000,
         "unit_cents": 2,
         "units": 0,
@@ -172,3 +179,47 @@ def test_aggregate_nothing_is_zero(agg: str) -> None:
 def test_aggregate_unknown_rejected() -> None:
     with pytest.raises(TierError):
         aggregate("avg", [1])  # type: ignore[arg-type]
+
+
+def test_billable_quantity_from_sql_totals() -> None:
+    totals = UsageTotals(total=22, peak=12, events=3)
+    assert billable_quantity("sum", totals) == 22
+    assert billable_quantity("max", totals) == 12
+    assert billable_quantity("count", totals) == 3
+    assert billable_quantity("max", UsageTotals()) == 0
+
+
+# ---------------------------------------------------------------- billing months
+
+
+def test_period_bounds_are_half_open_calendar_months_in_utc() -> None:
+    p = parse_period("2026-02")
+    assert p.start == datetime(2026, 2, 1, tzinfo=UTC)
+    assert p.end == datetime(2026, 3, 1, tzinfo=UTC)
+    assert str(p) == "2026-02"
+
+
+def test_period_year_rollover() -> None:
+    assert parse_period("2026-12").next() == Period(2027, 1)
+    assert parse_period("2026-01").previous() == Period(2025, 12)
+    assert parse_period("2026-12").end == datetime(2027, 1, 1, tzinfo=UTC)
+
+
+def test_period_containing_converts_to_utc() -> None:
+    # 23:30 on Jan 31 in New York is already February in UTC.
+    ny = timezone(timedelta(hours=-5))
+    assert period_containing(datetime(2026, 1, 31, 23, 30, tzinfo=ny)) == Period(2026, 2)
+    assert period_containing(datetime(2026, 3, 1, 0, 0, tzinfo=UTC)) == Period(2026, 3)
+    assert period_containing(datetime(2026, 2, 28, 23, 59, 59, 999999, tzinfo=UTC)) == Period(2026, 2)
+
+
+@pytest.mark.parametrize("bad", ["2026-13", "2026-00", "2026-1", "26-01", "2026-01-01", "", "1999-12", "abcd-ef"])
+def test_parse_period_rejects_malformed(bad: str) -> None:
+    with pytest.raises(TierError) as exc:
+        parse_period(bad)
+    assert exc.value.code == "period_invalid"
+
+
+def test_period_containing_needs_aware_datetime() -> None:
+    with pytest.raises(ValueError):
+        period_containing(datetime(2026, 1, 1))

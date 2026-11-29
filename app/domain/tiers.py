@@ -22,8 +22,10 @@ Aggregation turns a period's events into the quantity the tiers price:
 - count: the number of events, whatever their quantity.
 """
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import pairwise
 from typing import Final, Literal
 
@@ -71,7 +73,7 @@ class TieredAmount:
         """The breakdown stored on invoice_lines.tier_detail."""
         return [
             {
-                "from": c.from_unit,
+                "from_unit": c.from_unit,
                 "up_to": c.up_to,
                 "unit_cents": c.unit_cents,
                 "units": c.units,
@@ -139,13 +141,77 @@ def price_tiers(tiers: Sequence[Tier], quantity: int) -> TieredAmount:
     return TieredAmount(quantity, amount, tuple(charges))
 
 
-def aggregate(aggregation: Aggregation, quantities: Iterable[int]) -> int:
-    """The billable quantity of a period's events. No events = 0 for every aggregation."""
-    values = list(quantities)
+@dataclass(frozen=True, slots=True)
+class UsageTotals:
+    """A period's events for one meter, summarised (in SQL: sum, max and count)."""
+
+    total: int = 0
+    peak: int = 0
+    events: int = 0
+
+
+def billable_quantity(aggregation: Aggregation, totals: UsageTotals) -> int:
+    """The quantity the tiers price. No events = 0 for every aggregation."""
     if aggregation == "sum":
-        return sum(values)
+        return totals.total
     if aggregation == "max":
-        return max(values, default=0)
+        return totals.peak
     if aggregation == "count":
-        return len(values)
+        return totals.events
     raise TierError("aggregation_invalid", f"Unknown aggregation {aggregation!r}")
+
+
+def aggregate(aggregation: Aggregation, quantities: Iterable[int]) -> int:
+    """billable_quantity over raw event quantities (the in-memory twin of the SQL summary)."""
+    values = list(quantities)
+    return billable_quantity(aggregation, UsageTotals(sum(values), max(values, default=0), len(values)))
+
+
+# ---------------------------------------------------------------- billing months
+#
+# A usage billing period is a calendar month in UTC: [first instant of the month, first
+# instant of the next). Half-open, so an event at exactly midnight on the 1st belongs to the
+# new month and no instant belongs to two periods.
+
+_PERIOD_RE: Final = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class Period:
+    year: int
+    month: int
+
+    @property
+    def start(self) -> datetime:
+        return datetime(self.year, self.month, 1, tzinfo=UTC)
+
+    @property
+    def end(self) -> datetime:
+        return self.next().start
+
+    def next(self) -> "Period":
+        return Period(self.year + 1, 1) if self.month == 12 else Period(self.year, self.month + 1)
+
+    def previous(self) -> "Period":
+        return Period(self.year - 1, 12) if self.month == 1 else Period(self.year, self.month - 1)
+
+    def label(self) -> str:
+        return f"{self.year:04d}-{self.month:02d}"
+
+    def __str__(self) -> str:
+        return self.label()
+
+
+def parse_period(value: str) -> Period:
+    """'YYYY-MM' -> Period."""
+    match = _PERIOD_RE.match(value)
+    if match is None or int(match.group(1)) < 2000:
+        raise TierError("period_invalid", "Period must look like YYYY-MM")
+    return Period(int(match.group(1)), int(match.group(2)))
+
+
+def period_containing(at: datetime) -> Period:
+    if at.tzinfo is None:
+        raise ValueError("period_containing needs an aware datetime")
+    utc = at.astimezone(UTC)
+    return Period(utc.year, utc.month)
