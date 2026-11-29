@@ -14,7 +14,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -113,17 +113,31 @@ _RATE_ERRORS: dict[str, Callable[[], AppError]] = {
 }
 
 
+DEADLOCK_RETRIES = 3
+
+
 def _guarded[T](session: Session, op: Callable[[], T]) -> T:
-    """Run `op` in a savepoint; map the tax_rates constraint violations to AppErrors."""
-    try:
-        with session.begin_nested():
-            return op()
-    except IntegrityError as exc:
-        diag = getattr(exc.orig, "diag", None)
-        make = _RATE_ERRORS.get(getattr(diag, "constraint_name", None) or "")
-        if make is None:
-            raise
-        raise make() from exc
+    """Run `op` in a savepoint; map the tax_rates constraint violations to AppErrors.
+
+    Two transactions inserting conflicting ranges at the same moment each see the other's
+    in-progress row and wait on it, and Postgres breaks the cycle by aborting one with a
+    deadlock (40P01) instead of an exclusion violation. Rolling back to the savepoint keeps
+    the transaction usable, and the retry waits for the winner and then reports the overlap.
+    """
+    for attempt in range(DEADLOCK_RETRIES + 1):
+        try:
+            with session.begin_nested():
+                return op()
+        except IntegrityError as exc:
+            diag = getattr(exc.orig, "diag", None)
+            make = _RATE_ERRORS.get(getattr(diag, "constraint_name", None) or "")
+            if make is None:
+                raise
+            raise make() from exc
+        except OperationalError as exc:
+            if getattr(exc.orig, "sqlstate", None) != "40P01" or attempt == DEADLOCK_RETRIES:
+                raise
+    raise AssertionError("unreachable")
 
 
 def _postal(country: str, postal_code: str | None) -> str | None:

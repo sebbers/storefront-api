@@ -12,6 +12,9 @@ from app.db import new_session, transaction
 from app.errors import Conflict
 from app.schemas.tax import TaxRateCreate
 from app.services import tax as service
+from tests.conftest import truncate_all
+
+ROUNDS = 20
 
 
 def race(*jobs: Callable[[Any], Any]) -> list[Any]:
@@ -42,17 +45,22 @@ def rate(start: date, end: date | None, bps: int) -> TaxRateCreate:
 
 
 def test_c10_concurrent_overlapping_creates_one_wins(committed_db: None) -> None:
-    a, b = race(
-        lambda s: service.create_rate(s, rate(date(2026, 1, 1), None, 725), actor_id=None),
-        lambda s: service.create_rate(s, rate(date(2026, 6, 1), date(2027, 1, 1), 750), actor_id=None),
-    )
-    outcomes = sorted(type(r).__name__ for r in (a, b))
-    assert outcomes == ["Conflict", "TaxRateOut"], (a, b)
-    loser = a if isinstance(a, Conflict) else b
-    assert isinstance(loser, Conflict) and loser.code == "tax_rate_overlap"
-    with transaction() as s:
-        assert s.execute(text("SELECT count(*) FROM tax_rates")).scalar_one() == 1
-        assert s.execute(text("SELECT count(*) FROM audit_log WHERE action = 'tax_rate.created'")).scalar_one() == 1
+    # Repeated: when both inserts are in flight at once, Postgres sometimes breaks the wait cycle
+    # with a deadlock instead of an exclusion violation; the service must still answer 409.
+    for _ in range(ROUNDS):
+        truncate_all()
+        a, b = race(
+            lambda s: service.create_rate(s, rate(date(2026, 1, 1), None, 725), actor_id=None),
+            lambda s: service.create_rate(s, rate(date(2026, 6, 1), date(2027, 1, 1), 750), actor_id=None),
+        )
+        outcomes = sorted(type(r).__name__ for r in (a, b))
+        assert outcomes == ["Conflict", "TaxRateOut"], (a, b)
+        loser = a if isinstance(a, Conflict) else b
+        assert isinstance(loser, Conflict) and loser.code == "tax_rate_overlap"
+        with transaction() as s:
+            assert s.execute(text("SELECT count(*) FROM tax_rates")).scalar_one() == 1
+            created = s.execute(text("SELECT count(*) FROM audit_log WHERE action = 'tax_rate.created'"))
+            assert created.scalar_one() == 1
 
 
 def test_c10_concurrent_adjacent_creates_both_succeed(committed_db: None) -> None:

@@ -3,12 +3,14 @@
 
 from datetime import date
 
+import psycopg
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.errors import Conflict
+from app.repositories import tax as repo
 from app.schemas.tax import TaxRateCreate, TaxRateUpdate
 from app.services import tax as service
 from tests.factories.tax import make_rate
@@ -114,3 +116,29 @@ def test_c10_renaming_into_an_overlapping_jurisdiction_is_409(db: Session) -> No
     other = make_rate(db, jurisdiction="Calif.", start=date(2026, 1, 1))
     with pytest.raises(Conflict):
         service.update_rate(db, other, TaxRateUpdate(jurisdiction="California"), actor_id=None)
+
+
+def test_c10_a_deadlock_between_conflicting_inserts_is_retried(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Concurrent conflicting inserts can end in 40P01 instead of an exclusion violation (see the
+    # concurrency test). The service retries inside its savepoint and reports the real outcome.
+    real_insert = repo.insert_rate
+    calls: list[int] = []
+
+    def flaky(*args: object, **kwargs: object) -> repo.TaxRateRow:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OperationalError("INSERT", {}, psycopg.errors.DeadlockDetected("deadlock detected"))
+        return real_insert(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(repo, "insert_rate", flaky)
+    out = service.create_rate(db, body(date(2026, 1, 1), None), actor_id=None)
+    assert out.rate_bps == 725 and len(calls) == 2
+
+
+def test_c10_persistent_deadlocks_are_not_swallowed(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    def always(*args: object, **kwargs: object) -> repo.TaxRateRow:
+        raise OperationalError("INSERT", {}, psycopg.errors.DeadlockDetected("deadlock detected"))
+
+    monkeypatch.setattr(repo, "insert_rate", always)
+    with pytest.raises(OperationalError):
+        service.create_rate(db, body(date(2026, 1, 1), None), actor_id=None)
