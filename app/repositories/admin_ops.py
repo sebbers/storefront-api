@@ -232,8 +232,8 @@ def order_audit(session: Session, order_id: int, payment_ids: Sequence[int], ref
 
 
 def webhook_events_for_objects(session: Session, object_ids: Sequence[str]) -> list[Row]:
-    """Provider events whose data.object.id is one of `object_ids` (the order's PaymentIntent
-    ids), via webhook_events_object_id_idx."""
+    """Provider events whose data.object.id is one of `object_ids` (the order's PaymentIntent,
+    refund and refunded-charge ids), via webhook_events_object_id_idx."""
     if not object_ids:
         return []
     return _rows(

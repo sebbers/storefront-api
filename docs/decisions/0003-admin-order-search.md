@@ -517,9 +517,12 @@ These need a migration, which this track can't add:
    email case). Relevance sorting can't use an index at all; it is bounded by the match set.
 
 6. **Order timeline**: the detail view finds webhook events by `payload->'data'->'object'->>'id'`
-   (indexed by `webhook_events_object_id_idx`). `charge.refunded` events carry the intent in
-   `data.object.payment_intent` instead, so they are not on the timeline yet; matching them
-   would need
+   (indexed by `webhook_events_object_id_idx`), matching three kinds of object id: the order's
+   PaymentIntents (`payment_intent.*`), its refunds' `provider_refund_id` (`refund.created`,
+   `refund.updated`, `refund.failed` carry the `re_...` id) and the charge ids recorded by the
+   `payment.refund_reported` audit row (`charge.refunded` carries the `ch_...` id). A
+   `charge.refunded` event that was never processed against a known payment has no such audit
+   row and is missed; matching it by `data.object.payment_intent` would need
    `CREATE INDEX CONCURRENTLY webhook_events_payment_intent_idx ON webhook_events ((payload->'data'->'object'->>'payment_intent'));`
    (the refund's own row and audit rows are on the timeline either way).
 

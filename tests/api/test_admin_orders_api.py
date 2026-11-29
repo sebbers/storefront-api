@@ -22,7 +22,7 @@ from tests.factories.commerce import (
     run_jobs,
     send_webhook,
 )
-from tests.factories.ops import T0, login_admin, make_order, make_payment, make_refund
+from tests.factories.ops import T0, login_admin, make_order, make_payment, make_refund, make_webhook_event
 
 API = "/api/v1/admin"
 
@@ -178,6 +178,57 @@ def test_detail_timeline_excludes_other_orders(client: TestClient, db: Session) 
     assert "order.mine" in actions and "payment_intent.processing" in actions
     assert "order.note" not in actions and "payment.note" not in actions
     assert actions.count("payment_intent.processing") == 1
+
+
+def test_detail_timeline_includes_provider_refund_webhooks(client: TestClient, db: Session) -> None:
+    """refund.* events carry the refund's re_... id and charge.refunded the charge's ch_... id,
+    not the PaymentIntent id; both belong on the timeline where admins debug a refund."""
+    from app import audit
+
+    user = make_user(db)
+    order = make_order(db, user, status="partially_refunded")
+    payment, _ = make_payment(db, order)
+    make_refund(db, payment, amount_cents=500, status="failed", provider_refund_id="re_timeline_1")
+    audit.record(
+        db,
+        action="payment.refund_reported",
+        entity_type="payment",
+        entity_id=payment,
+        after={"amount_refunded_cents": 500, "charge_id": "ch_timeline_1"},
+    )
+    updated = make_webhook_event(
+        db, type="refund.updated", object_id="re_timeline_1", received_at=T0 + timedelta(minutes=2)
+    )
+    failed = make_webhook_event(
+        db, type="refund.failed", object_id="re_timeline_1", received_at=T0 + timedelta(minutes=3)
+    )
+    charge = make_webhook_event(
+        db, type="charge.refunded", object_id="ch_timeline_1", received_at=T0 + timedelta(minutes=1)
+    )
+    make_webhook_event(db, type="refund.updated", object_id="re_someone_else")
+    login_admin(client, db)
+
+    timeline = client.get(f"{API}/orders/{order}").json()["timeline"]
+    hooks = [(e["entity_id"], e["action"], e["detail"]["object_id"]) for e in timeline if e["source"] == "webhook"]
+    assert hooks == [
+        (charge, "charge.refunded", "ch_timeline_1"),
+        (updated, "refund.updated", "re_timeline_1"),
+        (failed, "refund.failed", "re_timeline_1"),
+    ]
+
+
+def test_timeline_object_ids_skips_refunds_without_a_provider_id() -> None:
+    from app.services.admin_ops import timeline_object_ids
+
+    payments = [{"provider_payment_id": "pi_1"}]
+    refunds = [{"provider_refund_id": None}, {"provider_refund_id": "re_1"}]
+    audit_rows = [
+        {"action": "payment.refund_reported", "after": {"charge_id": "ch_1"}},
+        {"action": "payment.refund_reported", "after": {"charge_id": "ch_1"}},
+        {"action": "order.paid", "after": {"charge_id": "ch_ignored"}},
+        {"action": "payment.refund_reported", "after": None},
+    ]
+    assert timeline_object_ids(payments, refunds, audit_rows) == ["pi_1", "re_1", "ch_1"]
 
 
 def test_detail_404(client: TestClient, db: Session) -> None:

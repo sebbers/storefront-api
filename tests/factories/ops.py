@@ -97,15 +97,27 @@ def make_payment(
 
 
 def make_refund(
-    db: Session, payment_id: int, *, amount_cents: int, status: str = "succeeded", created_at: datetime | None = None
+    db: Session,
+    payment_id: int,
+    *,
+    amount_cents: int,
+    status: str = "succeeded",
+    created_at: datetime | None = None,
+    provider_refund_id: str | None = None,
 ) -> int:
     return int(
         db.execute(
             text(
-                "INSERT INTO refunds (payment_id, amount_cents, status, reason, created_at)"
-                " VALUES (:pid, :amt, :status, 'requested_by_customer', :created) RETURNING id"
+                "INSERT INTO refunds (payment_id, amount_cents, status, reason, created_at, provider_refund_id)"
+                " VALUES (:pid, :amt, :status, 'requested_by_customer', :created, :prid) RETURNING id"
             ),
-            {"pid": payment_id, "amt": amount_cents, "status": status, "created": created_at or T0},
+            {
+                "pid": payment_id,
+                "amt": amount_cents,
+                "status": status,
+                "created": created_at or T0,
+                "prid": provider_refund_id,
+            },
         ).scalar_one()
     )
 
