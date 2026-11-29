@@ -16,6 +16,7 @@ from app.events import emit
 from app.repositories import orders as orders_repo
 from app.services import fulfilment
 from tests.factories import make_product, make_user
+from tests.factories.ledger import make_payment, make_refund
 from tests.factories.platform import make_order
 
 NOW = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
@@ -161,7 +162,11 @@ def test_refund_counters(db: Session) -> None:
         counter("storefront_refunded_cents_total", currency="USD"),
     )
     full = counter("storefront_orders_refunded_total", fully="false")
-    emit(db, "refund.succeeded", refund_id=1, payment_id=1, order_id=order_id, amount_cents=1250)
+    # Real payment and refund rows: the ledger track's refund.succeeded subscriber posts the
+    # refund in this transaction and raises (rolling the emitter back) if the row is missing.
+    payment_id = make_payment(db, order_id, 5000)
+    refund_id = make_refund(db, payment_id, 1250)
+    emit(db, "refund.succeeded", refund_id=refund_id, payment_id=payment_id, order_id=order_id, amount_cents=1250)
     emit(db, "order.refunded", order_id=order_id, fully=False)
     db.commit()
     assert counter("storefront_refunds_total", currency="USD") == n + 1
