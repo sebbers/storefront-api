@@ -103,7 +103,7 @@ paths = ["app/services/ledger.py", "app/services/reconciliation.py", "app/reposi
          "tests/**/test_ledger*.py", "tests/**/test_reconcil*.py", "tests/factories/ledger.py"]
 
 [agents.platform]
-paths = ["app/main.py", "app/observability.py", "app/prometheus.py", "app/graphql/**", "scripts/load_test_data.py",
+paths = ["app/main.py", "app/jobs/worker.py", "app/handlers/metrics.py", "app/observability.py", "app/prometheus.py", "app/graphql/**", "scripts/load_test_data.py",
          "loadtest/**", "docs/decisions/0007-*.md", "tests/**/test_graphql*.py", "tests/**/test_observability*.py",
          "tests/**/test_prometheus*.py", "tests/factories/platform.py"]
 
