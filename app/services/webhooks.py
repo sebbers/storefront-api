@@ -9,12 +9,19 @@ enqueues nothing (C1). Nothing is processed inline: the provider gets its 200 fa
 for a job that runs twice). Otherwise it locks the payment, applies the payment and order
 state machines (stale or duplicate transitions are ignored: C8) and, on success, fulfils the
 order, all in the job's one transaction. Then it marks the event processed.
+
+Saved cards: when payment_intent.succeeded pays an order with recurring lines, or
+setup_intent.succeeded completes a free-trial checkout, the card is saved to payment_methods
+(the first one becomes the user's default) before the order is marked paid, so "order.paid"
+subscribers (subscriptions) find it. Its details come from the provider, fetched by
+`card_to_save` BEFORE the job locks anything: no provider call while holding row locks.
 """
 
 from datetime import datetime
 from typing import Any
 
 import structlog
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -22,7 +29,7 @@ from app.domain import order_state, payment_state
 from app.domain.payment_state import PaymentStatus
 from app.events import emit
 from app.jobs.queue import enqueue
-from app.payments.provider import WebhookEvent
+from app.payments.provider import CardDetails, PaymentProvider, WebhookEvent
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
 from app.repositories.payments import Payment, StoredEvent
@@ -56,8 +63,48 @@ def receive(session: Session, *, provider: str, event: WebhookEvent) -> bool:
     return event_row is not None
 
 
-def process(session: Session, webhook_event_id: int, *, payment_provider: str, now: datetime) -> None:
-    """Handle one stored event in the caller's transaction (the job's)."""
+SETUP_SUCCEEDED = "setup_intent.succeeded"
+
+
+def _payment_method_id(obj: dict[str, Any]) -> str | None:
+    pm = obj.get("payment_method")
+    if isinstance(pm, dict):
+        pm = pm.get("id")
+    return pm if isinstance(pm, str) and pm else None
+
+
+def card_to_save(
+    session: Session, provider: PaymentProvider, webhook_event_id: int, *, payment_provider: str
+) -> CardDetails | None:
+    """The card this event will save, fetched from the provider now, before `process` locks
+    anything. Reads only, then ends its transaction before calling out. None when the event
+    saves no card (already processed, no payment method, an order without recurring lines)."""
+    stored = payments_repo.get_event(session, webhook_event_id)
+    pm: str | None = None
+    if stored is not None and stored.processed_at is None:
+        obj: dict[str, Any] = stored.payload.get("data", {}).get("object", {})
+        candidate = _payment_method_id(obj)
+        if candidate and stored.type == SETUP_SUCCEEDED:
+            pm = candidate
+        elif candidate and stored.type == "payment_intent.succeeded":
+            payment = payments_repo.find_by_provider_id(session, payment_provider, str(obj.get("id", "")))
+            order_id = payment.order_id if payment is not None else _metadata_order_id(obj)
+            if order_id is not None and orders_repo.has_recurring_items(session, order_id):
+                pm = candidate
+    session.commit()
+    return provider.get_payment_method(pm) if pm else None
+
+
+def process(
+    session: Session,
+    webhook_event_id: int,
+    *,
+    payment_provider: str,
+    now: datetime,
+    card: CardDetails | None = None,
+) -> None:
+    """Handle one stored event in the caller's transaction (the job's). `card` is what
+    `card_to_save` fetched for this event, if anything."""
     stored = payments_repo.lock_event(session, webhook_event_id)
     if stored is None:
         log.warning("webhook.missing", webhook_event_id=webhook_event_id)
@@ -76,7 +123,10 @@ def process(session: Session, webhook_event_id: int, *, payment_provider: str, n
             stored=stored,
             provider=payment_provider,
             now=now,
+            card=card,
         )
+    elif stored.type == SETUP_SUCCEEDED:
+        note = _apply_setup_succeeded(session, obj, stored=stored, provider=payment_provider, card=card, now=now)
     elif stored.type == "charge.refunded":
         _note_refund(session, obj, provider=payment_provider)
     else:
@@ -169,6 +219,7 @@ def _apply_intent_event(
     stored: StoredEvent,
     provider: str,
     now: datetime,
+    card: CardDetails | None = None,
 ) -> str | None:
     """Apply one intent event. Returns a note for the webhook event when it was flagged."""
     payment = _locked_payment(session, obj, provider=provider)
@@ -244,6 +295,8 @@ def _apply_intent_event(
                 reason="paid_after_cancel",
                 detail={"event_id": stored.event_id},
             )
+        if orders_repo.has_recurring_items(session, order.id):
+            _save_card(session, obj, order=order, provider=provider, card=card)
         fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
     elif new_status == "failed":
         _move_order(session, order, "payment_failed", now=now)
@@ -254,6 +307,90 @@ def _apply_intent_event(
             _move_order(session, order, "cancel", now=now)
     elif new_status in ("processing", "requires_action") and order.status == "failed":
         _move_order(session, order, "retry", now=now)
+    return None
+
+
+def _save_card(
+    session: Session, obj: dict[str, Any], *, order: orders_repo.Order, provider: str, card: CardDetails | None
+) -> None:
+    """Save the event's card for the order's user (once), default if they have none yet."""
+    pm = _payment_method_id(obj)
+    if pm is None:
+        log.warning("payment_method.missing", order_id=order.id, object_id=obj.get("id"))
+        return
+    if card is None or card.id != pm:
+        # The job handler always fetches it first; a missing card means it was not fetched,
+        # so fail and let the job retry rather than start a subscription with no card.
+        raise RuntimeError(f"card details for {pm} were not fetched before processing")
+    new_id = payments_repo.insert_payment_method(
+        session,
+        user_id=order.user_id,
+        provider=provider,
+        provider_payment_method_id=pm,
+        brand=card.brand,
+        last4=card.last4,
+        exp_month=card.exp_month,
+        exp_year=card.exp_year,
+    )
+    if new_id is None:
+        log.info("payment_method.already_saved", order_id=order.id)
+        return
+    try:
+        with session.begin_nested():  # a concurrent default for the same user loses cleanly
+            is_default = payments_repo.make_default_if_none(session, user_id=order.user_id, payment_method_id=new_id)
+    except IntegrityError:
+        is_default = False
+    audit.record(
+        session,
+        action="payment_method.saved",
+        entity_type="payment_method",
+        entity_id=new_id,
+        after={
+            "user_id": order.user_id,
+            "order_id": order.id,
+            "brand": card.brand,
+            "last4": card.last4,
+            "is_default": is_default,
+        },
+    )
+    log.info("payment_method.saved", order_id=order.id, payment_method_id=new_id, is_default=is_default)
+
+
+def _apply_setup_succeeded(
+    session: Session,
+    obj: dict[str, Any],
+    *,
+    stored: StoredEvent,
+    provider: str,
+    card: CardDetails | None,
+    now: datetime,
+) -> str | None:
+    """A free-trial checkout's SetupIntent succeeded: save the card and pay the $0 order."""
+    order_id = _metadata_order_id(obj)
+    order = orders_repo.lock(session, order_id) if order_id is not None else None
+    if order is None:
+        log.warning("webhook.setup_unknown_order", setup_intent_id=obj.get("id"))
+        return None
+    reason: str | None = None
+    customer = obj.get("customer")
+    if order.kind != "checkout" or order.total_cents != 0:
+        reason = "setup_for_charged_order"  # only a $0 order may be paid by saving a card
+    elif customer and customer != orders_repo.contact(session, order.user_id).stripe_customer_id:
+        reason = "setup_customer_mismatch"
+    elif order.status == "canceled":
+        reason = "setup_after_cancel"
+    if reason is not None:
+        audit.record(
+            session,
+            action="order.needs_review",
+            entity_type="order",
+            entity_id=order.id,
+            after={"reason": reason, "event_id": stored.event_id, "setup_intent_id": obj.get("id")},
+        )
+        log.error("order.needs_review", order_id=order.id, reason=reason)
+        return f"needs_review: {reason}"
+    _save_card(session, obj, order=order, provider=provider, card=card)
+    fulfilment.mark_order_paid(session, order, now=now, payment_id=None)
     return None
 
 

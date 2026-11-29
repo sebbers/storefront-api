@@ -19,8 +19,11 @@ def process_webhook(session: Session, payload: dict[str, Any], clock: Clock) -> 
     """One stored webhook event, in this job's single transaction. On failure the error is
     recorded on the webhook_events row (its own small transaction) and the job retries."""
     event_id = int(payload["webhook_event_id"])
+    provider = get_provider()
     try:
-        webhooks.process(session, event_id, payment_provider=get_provider().name, now=clock.now())
+        # Provider calls first, with no row locked; then the one locking transaction.
+        card = webhooks.card_to_save(session, provider, event_id, payment_provider=provider.name)
+        webhooks.process(session, event_id, payment_provider=provider.name, now=clock.now(), card=card)
     except Exception as exc:
         session.rollback()
         payments_repo.mark_event_failed(session, event_id, repr(exc))

@@ -136,6 +136,7 @@ class FakeProvider:
         return result
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
+        self.calls.append(("get_payment_method", {"pm": payment_method_id}))
         brand, last4 = CARDS.get(payment_method_id, ("visa", "4242"))
         return CardDetails(payment_method_id, brand, last4, 12, 2030)
 

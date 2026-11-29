@@ -242,6 +242,15 @@ def items(session: Session, order_id: int) -> list[OrderItem]:
     ]
 
 
+def has_recurring_items(session: Session, order_id: int) -> bool:
+    return bool(
+        session.execute(
+            text("SELECT EXISTS (SELECT 1 FROM order_items WHERE order_id = :id AND price_kind = 'recurring')"),
+            {"id": order_id},
+        ).scalar_one()
+    )
+
+
 def list_for_user(
     session: Session, user_id: int, *, limit: int, after: tuple[datetime, int] | None
 ) -> list[OrderSummary]:
