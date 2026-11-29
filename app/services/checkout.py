@@ -55,7 +55,7 @@ class Quote:
 @dataclass(frozen=True)
 class CheckoutResult:
     status_code: int
-    body: dict[str, Any]  # CheckoutResponse fields
+    body: dict[str, Any]  # the CheckoutOut fields, as stored on the idempotency key
     replayed: bool = False
 
 
