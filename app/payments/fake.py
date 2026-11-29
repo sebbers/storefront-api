@@ -3,7 +3,9 @@
 - The same idempotency key returns the same object instead of charging again.
 - Payment method ids decide outcomes: "pm_card_visa" succeeds, "pm_card_declined" fails with
   card_declined, "pm_card_authentication_required" needs 3DS (requires_action).
-- Webhooks are signed like Stripe's (`t=<ts>,v1=<hmac>`), and `signed_event()` builds one.
+- Webhooks are signed like Stripe's (`t=<ts>,v1=<hmac>`), and `signed_event()` builds one,
+  with the event's `created` Unix time like Stripe's, so out-of-order handling (C8) works in
+  dev too.
 """
 
 import hashlib
@@ -108,7 +110,9 @@ class FakeProvider:
         return result
 
     def refund(self, *, payment_id: str, amount_cents: int, idempotency_key: str) -> RefundResult:
-        self.calls.append(("refund", {"payment_id": payment_id, "amount_cents": amount_cents}))
+        self.calls.append(
+            ("refund", {"payment_id": payment_id, "amount_cents": amount_cents, "idempotency_key": idempotency_key})
+        )
 
         def make() -> RefundResult:
             paid = self._amounts.get(payment_id)
@@ -122,6 +126,8 @@ class FakeProvider:
         return result
 
     def create_setup_intent(self, *, customer_id: str, idempotency_key: str) -> SetupIntent:
+        self.calls.append(("create_setup_intent", {"customer_id": customer_id, "idempotency_key": idempotency_key}))
+
         def make() -> SetupIntent:
             sid = self._id("seti")
             return SetupIntent(sid, f"{sid}_secret")
@@ -130,6 +136,7 @@ class FakeProvider:
         return result
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
+        self.calls.append(("get_payment_method", {"pm": payment_method_id}))
         brand, last4 = CARDS.get(payment_method_id, ("visa", "4242"))
         return CardDetails(payment_method_id, brand, last4, 12, 2030)
 
@@ -143,8 +150,22 @@ class FakeProvider:
         mac = hmac.new(self.webhook_secret.encode(), f"{ts}.".encode() + payload, hashlib.sha256).hexdigest()
         return f"t={ts},v1={mac}"
 
-    def signed_event(self, event_type: str, obj: dict[str, Any], event_id: str | None = None) -> tuple[bytes, str]:
-        body = json.dumps({"id": event_id or self._id("evt"), "type": event_type, "data": {"object": obj}}).encode()
+    def signed_event(
+        self,
+        event_type: str,
+        obj: dict[str, Any],
+        event_id: str | None = None,
+        *,
+        created: int | None = None,
+    ) -> tuple[bytes, str]:
+        """A signed event like Stripe's. `created` (Unix seconds) defaults to now."""
+        event = {
+            "id": event_id or self._id("evt"),
+            "type": event_type,
+            "created": int(time.time()) if created is None else created,
+            "data": {"object": obj},
+        }
+        body = json.dumps(event).encode()
         return body, self.sign(body)
 
     def parse_webhook(self, payload: bytes, signature: str | None) -> WebhookEvent:

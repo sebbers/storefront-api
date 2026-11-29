@@ -11,7 +11,7 @@ import pytest
 import stripe
 
 from app.payments.provider import InvalidSignature, ProviderError
-from app.payments.stripe_provider import StripeProvider
+from app.payments.stripe_provider import StripeProvider, metadata_for_key
 
 WHSEC = "whsec_test_secret"
 
@@ -198,7 +198,12 @@ def test_refund(provider: StripeProvider, http: RecordingHTTP, stripe_status: st
     http.respond("POST", "/v1/refunds", {"id": "re_1", "object": "refund", "status": stripe_status})
     result = provider.refund(payment_id="pi_1", amount_cents=500, idempotency_key="refund:3")
     assert (result.id, result.status) == ("re_1", ours)
-    assert http.last["params"] == {"payment_intent": "pi_1", "amount": "500"}
+    assert http.last["params"] == {
+        "payment_intent": "pi_1",
+        "amount": "500",
+        "metadata[idempotency_key]": "refund:3",
+        "metadata[refund_id]": "3",
+    }
     assert http.last["headers"]["Idempotency-Key"] == "refund:3"
 
 
@@ -207,6 +212,26 @@ def test_setup_intent(provider: StripeProvider, http: RecordingHTTP) -> None:
     result = provider.create_setup_intent(customer_id="cus_1", idempotency_key="setup:1")
     assert (result.id, result.client_secret) == ("seti_1", "seti_1_s")
     assert http.last["params"]["usage"] == "off_session" and http.last["headers"]["Idempotency-Key"] == "setup:1"
+    assert http.last["params"]["metadata[idempotency_key]"] == "setup:1"
+
+
+def test_checkout_setup_intent_metadata_names_the_order(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/setup_intents", {"id": "seti_2", "object": "setup_intent", "client_secret": "seti_2_s"})
+    provider.create_setup_intent(customer_id="cus_1", idempotency_key="order:42:seti")
+    assert http.last["params"]["metadata[order_id]"] == "42"
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("refund:7", {"idempotency_key": "refund:7", "refund_id": "7"}),
+        ("order:12:seti", {"idempotency_key": "order:12:seti", "order_id": "12"}),
+        ("customer:3", {"idempotency_key": "customer:3"}),
+        ("refund:abc", {"idempotency_key": "refund:abc"}),
+    ],
+)
+def test_metadata_for_key(key: str, expected: dict[str, str]) -> None:
+    assert metadata_for_key(key) == expected
 
 
 def test_payment_method_details_and_detach(provider: StripeProvider, http: RecordingHTTP) -> None:

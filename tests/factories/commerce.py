@@ -1,6 +1,5 @@
 """Commerce test helpers: provider override, carts, checkout, webhooks, running jobs in-session."""
 
-import json
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -104,18 +103,8 @@ def send_webhook(
     created: int | None = None,
 ) -> Any:
     """Deliver a signed event. `created` is the provider's event time (Unix seconds), which
-    real Stripe events always carry; FakeProvider.signed_event leaves it out."""
-    if created is None:
-        body, signature = fake.signed_event(event_type, obj, event_id=event_id)
-    else:
-        event = {
-            "id": event_id or f"evt_{uuid.uuid4().hex[:16]}",
-            "type": event_type,
-            "created": created,
-            "data": {"object": obj},
-        }
-        body = json.dumps(event).encode()
-        signature = fake.sign(body)
+    every Stripe event carries; FakeProvider.signed_event defaults it to now."""
+    body, signature = fake.signed_event(event_type, obj, event_id=event_id, created=created)
     return client.post(
         "/api/v1/webhooks/stripe",
         content=body,
@@ -212,3 +201,65 @@ def committed_order(fake: FakeProvider, *, price_id: int, quantity: int = 1, key
         webhooks.receive(s, provider="stripe", event=event)
         stored = s.execute(text("SELECT id FROM webhook_events WHERE event_id = :e"), {"e": event_id}).scalar_one()
         return int(order.id), int(stored)
+
+
+# --- refunds ---------------------------------------------------------------------------------
+
+
+def paid_order(
+    client: TestClient,
+    db: Session,
+    fake: FakeProvider,
+    *,
+    amount_cents: int = 5000,
+    quantity: int = 1,
+    license: bool = False,
+    keys: int = 0,
+) -> Any:
+    """A new buyer's order, checked out and paid through the succeeded webhook. Leaves the
+    buyer logged in. Returns the orders row."""
+    from tests.factories import login, make_product, make_user
+
+    login(client, db, make_user(db, name="Rita Refund"))
+    product, price = make_product(db, license=license, amount_cents=amount_cents)
+    if keys:
+        add_keys(db, product, keys)
+    add_to_cart(client, price, quantity)
+    number = checkout(client)["order_number"]
+    assert send_webhook(client, fake, "payment_intent.succeeded", intent_object(db, number)).status_code == 200
+    run_jobs(db, kinds={"process_webhook"})
+    order = order_row(db, number)
+    assert order.status == "paid"
+    return order
+
+
+def refund_row(db: Session, refund_id: int) -> Any:
+    return db.execute(text("SELECT * FROM refunds WHERE id = :id"), {"id": refund_id}).one()
+
+
+def refund_object(
+    db: Session, order_id: int, *, refund_id: str, amount: int, status: str = "succeeded", **extra: Any
+) -> dict[str, Any]:
+    """A provider refund object (as in charge.refunded's list or a refund.* event)."""
+    payment = payment_row(db, order_id)
+    return {
+        "id": refund_id,
+        "object": "refund",
+        "amount": amount,
+        "currency": "usd",
+        "status": status,
+        "payment_intent": payment.provider_payment_id,
+        **extra,
+    }
+
+
+def charge_refunded(db: Session, order_id: int, *refunds: dict[str, Any]) -> dict[str, Any]:
+    payment = payment_row(db, order_id)
+    return {
+        "id": "ch_test",
+        "object": "charge",
+        "payment_intent": payment.provider_payment_id,
+        "amount": int(payment.amount_cents),
+        "amount_refunded": sum(int(r["amount"]) for r in refunds if r["status"] == "succeeded"),
+        "refunds": {"object": "list", "data": list(refunds)},
+    }

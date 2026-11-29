@@ -1,7 +1,8 @@
 """Orders and order items. SQL only.
 
-Order items are snapshots (C9): product name, unit amount, quantity, discount, tax and line
-total are copied at checkout and never recomputed from the catalog.
+Order items are snapshots (C9): product name, unit amount, quantity, discount, tax, line
+total, whether the product delivers a license key and its download URL are copied at checkout
+and never recomputed from the catalog.
 """
 
 import json
@@ -135,16 +136,27 @@ def insert_order(
     return _order(row)
 
 
-def insert_item(session: Session, order_id: int, line: LineTotal, *, tax_jurisdiction: str | None) -> int:
+def insert_item(
+    session: Session,
+    order_id: int,
+    line: LineTotal,
+    *,
+    tax_jurisdiction: str | None,
+    delivers_license_key: bool = False,
+    download_url: str | None = None,
+) -> int:
+    """Insert one item snapshot. `delivers_license_key` and `download_url` are copied from the
+    product at checkout (C9): editing the product later never changes what this order delivers."""
     return int(
         session.execute(
             text(
                 """
                 INSERT INTO order_items (order_id, product_id, price_id, product_name, price_kind,
                                          unit_amount_cents, quantity, discount_cents, tax_cents,
-                                         tax_rate_bps, tax_jurisdiction, line_total_cents)
+                                         tax_rate_bps, tax_jurisdiction, line_total_cents,
+                                         delivers_license_key, download_url)
                 VALUES (:order_id, :product_id, :price_id, :product_name, :price_kind, :unit, :qty,
-                        :discount, :tax, :rate, :jurisdiction, :line_total)
+                        :discount, :tax, :rate, :jurisdiction, :line_total, :delivers, :download_url)
                 RETURNING id
                 """
             ),
@@ -161,6 +173,8 @@ def insert_item(session: Session, order_id: int, line: LineTotal, *, tax_jurisdi
                 "rate": line.tax_rate_bps,
                 "jurisdiction": tax_jurisdiction,
                 "line_total": line.line_total_cents,
+                "delivers": delivers_license_key,
+                "download_url": download_url,
             },
         ).scalar_one()
     )
@@ -199,8 +213,8 @@ def items(session: Session, order_id: int) -> list[OrderItem]:
             """
             SELECT oi.id, oi.order_id, oi.product_id, oi.price_id, oi.product_name, oi.price_kind,
                    oi.unit_amount_cents, oi.quantity, oi.discount_cents, oi.tax_cents, oi.tax_rate_bps,
-                   oi.line_total_cents, p.delivers_license_key, p.download_url
-              FROM order_items oi JOIN products p ON p.id = oi.product_id
+                   oi.line_total_cents, oi.delivers_license_key, oi.download_url
+              FROM order_items oi
              WHERE oi.order_id = :id
              ORDER BY oi.id
             """
@@ -226,6 +240,15 @@ def items(session: Session, order_id: int) -> list[OrderItem]:
         )
         for r in rows
     ]
+
+
+def has_recurring_items(session: Session, order_id: int) -> bool:
+    return bool(
+        session.execute(
+            text("SELECT EXISTS (SELECT 1 FROM order_items WHERE order_id = :id AND price_kind = 'recurring')"),
+            {"id": order_id},
+        ).scalar_one()
+    )
 
 
 def list_for_user(
@@ -272,3 +295,22 @@ def contact(session: Session, user_id: int) -> Contact:
         {"id": user_id},
     ).one()
     return Contact(row.email, row.name, row.stripe_customer_id)
+
+
+def abandoned_setup_orders(session: Session, *, before: datetime, limit: int) -> list[int]:
+    """Pending $0 checkout orders (free trials waiting for their SetupIntent) created before
+    `before`, with no payment: the card was never collected."""
+    rows = session.execute(
+        text(
+            """
+            SELECT o.id FROM orders o
+             WHERE o.status = 'pending' AND o.kind = 'checkout' AND o.total_cents = 0
+               AND o.created_at < :before
+               AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id)
+             ORDER BY o.created_at, o.id
+             LIMIT :limit
+            """
+        ),
+        {"before": before, "limit": limit},
+    ).scalars()
+    return [int(r) for r in rows]

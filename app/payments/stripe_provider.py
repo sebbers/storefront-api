@@ -9,6 +9,7 @@ ChargeResult (failed, or requires_action for 3D Secure), everything else a Provi
 """
 
 import json
+import re
 from typing import Any, Literal, cast
 
 import stripe
@@ -35,6 +36,21 @@ _INTENT_STATUS: dict[str, IntentStatus] = {
     "succeeded": "succeeded",
     "canceled": "canceled",
 }
+
+
+def metadata_for_key(idempotency_key: str) -> dict[str, str]:
+    """Metadata for objects whose create call has no metadata of its own in the provider
+    protocol (refunds, SetupIntents). Our idempotency keys name our row ("refund:<id>",
+    "order:<id>:seti"), so the object's webhooks can be matched back to it even when they
+    arrive before we stored the provider's id."""
+    meta = {"idempotency_key": idempotency_key}
+    match = _KEY_PATTERN.match(idempotency_key)
+    if match is not None:
+        meta[f"{match['kind']}_id"] = match["id"]
+    return meta
+
+
+_KEY_PATTERN = re.compile(r"^(?P<kind>refund|order):(?P<id>\d+)(?::[a-z]+)?$")
 
 
 def _provider_error(exc: stripe.StripeError) -> ProviderError:
@@ -157,7 +173,11 @@ class StripeProvider:
     def refund(self, *, payment_id: str, amount_cents: int, idempotency_key: str) -> RefundResult:
         try:
             refund = self._client.v1.refunds.create(
-                params={"payment_intent": payment_id, "amount": amount_cents},
+                params={
+                    "payment_intent": payment_id,
+                    "amount": amount_cents,
+                    "metadata": metadata_for_key(idempotency_key),
+                },
                 options={"idempotency_key": idempotency_key},
             )
         except stripe.StripeError as exc:
@@ -175,6 +195,7 @@ class StripeProvider:
                     "customer": customer_id,
                     "usage": "off_session",
                     "automatic_payment_methods": {"enabled": True},
+                    "metadata": metadata_for_key(idempotency_key),
                 },
                 options={"idempotency_key": idempotency_key},
             )

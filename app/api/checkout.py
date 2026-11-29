@@ -35,6 +35,7 @@ def quote(body: QuoteIn, db: DB, ident: CartIdent, clock: ClockDep) -> QuoteOut:
                 product_name=line.product_name,
                 quantity=line.quantity,
                 unit_amount_cents=line.unit_amount_cents,
+                trial_days=line.trial_days,
                 subtotal_cents=line.subtotal_cents,
                 discount_cents=line.discount_cents,
                 tax_cents=line.tax_cents,
@@ -61,7 +62,11 @@ def quote(body: QuoteIn, db: DB, ident: CartIdent, clock: ClockDep) -> QuoteOut:
     responses={
         400: {"model": ErrorResponse, "description": "cart_empty, idempotency_key_required, discount errors"},
         401: {"model": ErrorResponse},
-        409: {"model": ErrorResponse, "description": "request_in_progress, cart_item_unavailable"},
+        409: {
+            "model": ErrorResponse,
+            "description": "request_in_progress, cart_item_unavailable, order_canceled (a retry resumed an order"
+            " that was canceled since: start a new checkout with a new key)",
+        },
         422: {"model": ErrorResponse, "description": "idempotency_key_reused, invalid_request"},
         502: {"model": ErrorResponse, "description": "payment_provider_error (safe to retry with the same key)"},
     },
@@ -74,8 +79,10 @@ def create_checkout(
     clock: ClockDep,
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> JSONResponse:
-    """Create the pending order and its PaymentIntent; returns the client_secret for the Payment
-    Element. Retrying with the same Idempotency-Key returns the same order (header
+    """Create the pending order and its PaymentIntent (mode "payment") or, when nothing is due
+    today because of a free trial, a SetupIntent (mode "setup"); returns the client_secret for
+    the Payment Element. A $0 order with nothing to charge later is paid at once (mode "none").
+    Retrying with the same Idempotency-Key returns the same order (header
     Idempotent-Replayed: true on a replay)."""
     result = checkout_service.create_checkout(
         db, provider, user, idempotency_key=idempotency_key, address=body.billing_address, now=clock.now()

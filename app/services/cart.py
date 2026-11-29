@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.tokens import hash_token, new_token
 from app.domain.lines import DiscountResult, PricedLine
-from app.domain.pricing import OrderTotals, price_lines
+from app.domain.pricing import OrderTotals, due_today, price_lines
 from app.errors import AppError, NotFound
 from app.repositories import carts as carts_repo
 from app.repositories.carts import MAX_QUANTITY, Cart, CartItem
@@ -65,16 +65,20 @@ class CartChange:
 
 
 def to_priced_line(item: CartItem) -> PricedLine:
-    return PricedLine(
-        price_id=item.price_id,
-        product_id=item.product_id,
-        product_name=item.product_name,
-        price_kind=item.price_kind,  # type: ignore[arg-type]
-        unit_amount_cents=item.unit_amount_cents,
-        quantity=item.quantity,
-        interval=item.interval,
-        interval_count=item.interval_count,
-        trial_days=item.trial_days,
+    """The cart item as charged today: a recurring line in a free trial is $0 (pricing.due_today);
+    the cart still shows its catalog unit price and trial_days."""
+    return due_today(
+        PricedLine(
+            price_id=item.price_id,
+            product_id=item.product_id,
+            product_name=item.product_name,
+            price_kind=item.price_kind,  # type: ignore[arg-type]
+            unit_amount_cents=item.unit_amount_cents,
+            quantity=item.quantity,
+            interval=item.interval,
+            interval_count=item.interval_count,
+            trial_days=item.trial_days,
+        )
     )
 
 
@@ -122,7 +126,7 @@ def price_cart(
     view_lines = []
     for item in items:
         lt = by_item.get(item.id)
-        subtotal = item.unit_amount_cents * item.quantity
+        subtotal = lt.subtotal_cents if lt else item.unit_amount_cents * item.quantity
         view_lines.append(
             CartLine(
                 item=item,

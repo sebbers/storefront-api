@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from app.domain.lines import DiscountResult, PricedLine, TaxResult
-from app.domain.money import Money
 
 
 class PricingError(ValueError):
@@ -33,6 +32,7 @@ class LineTotal:
     tax_cents: int
     tax_rate_bps: int | None
     line_total_cents: int
+    trial_days: int = 0  # > 0: a recurring line in a free trial, priced at $0 today
 
 
 @dataclass(frozen=True)
@@ -93,35 +93,19 @@ def price_lines(
                 tax_cents=tax_cents,
                 tax_rate_bps=rate,
                 line_total_cents=subtotal - line_discount + tax_cents,
+                trial_days=line.trial_days,
             )
         )
     return _order_totals(tuple(totals), currency)
 
 
-def split_units(line: LineTotal) -> list[LineTotal]:
-    """Split a line of quantity N into N lines of quantity 1, spreading its discount and tax so
-    the parts sum exactly to the original (Money.allocate; leftover cents go first).
-
-    Used for products that deliver license keys: the schema allows one key per order item
-    (license_keys.order_item_id is UNIQUE), so N seats become N order items."""
-    if line.quantity == 1:
-        return [line]
-    weights = [1] * line.quantity
-    discounts = Money(line.discount_cents).allocate(weights)
-    taxes = Money(line.tax_cents).allocate(weights)
-    parts = []
-    for d, t in zip(discounts, taxes, strict=True):
-        parts.append(
-            replace(
-                line,
-                quantity=1,
-                subtotal_cents=line.unit_amount_cents,
-                discount_cents=d.cents,
-                tax_cents=t.cents,
-                line_total_cents=line.unit_amount_cents - d.cents + t.cents,
-            )
-        )
-    return parts
+def due_today(line: PricedLine) -> PricedLine:
+    """The line as charged today. A recurring line whose price has a free trial costs $0 now:
+    its first charge happens at the end of the trial (the renewal engine charges the price
+    then). Everything else is charged in full."""
+    if line.price_kind == "recurring" and line.trial_days > 0 and line.unit_amount_cents != 0:
+        return replace(line, unit_amount_cents=0)
+    return line
 
 
 def _order_totals(lines: tuple[LineTotal, ...], currency: str) -> OrderTotals:

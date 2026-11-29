@@ -1,9 +1,9 @@
-"""domain/pricing: per-line and order totals, discount and tax slots, validation, unit split."""
+"""domain/pricing: per-line and order totals, discount and tax slots, validation, trial pricing."""
 
 import pytest
 
 from app.domain.lines import DiscountResult, PricedLine, TaxResult
-from app.domain.pricing import PricingError, price_lines, split_units
+from app.domain.pricing import PricingError, due_today, price_lines
 
 
 def line(unit: int, qty: int = 1, price_id: int = 1, kind: str = "one_time") -> PricedLine:
@@ -84,19 +84,17 @@ def test_float_unit_amount_rejected() -> None:
         price_lines([bad])
 
 
-def test_split_units_preserves_totals() -> None:
-    totals = price_lines([line(1000, 3)], DiscountResult(1, "X", [100]), TaxResult([73], [725]))
-    parts = split_units(totals.lines[0])
-    assert [p.quantity for p in parts] == [1, 1, 1]
-    assert sum(p.discount_cents for p in parts) == 100
-    assert sum(p.tax_cents for p in parts) == 73
-    assert [p.discount_cents for p in parts] == [34, 33, 33]
-    for p in parts:
-        assert p.line_total_cents == p.unit_amount_cents * p.quantity - p.discount_cents + p.tax_cents
-        assert p.tax_rate_bps == 725
-    assert sum(p.line_total_cents for p in parts) == totals.lines[0].line_total_cents
+def test_due_today_trial_line_is_free() -> None:
+    trial = PricedLine(1, 1, "Pro monthly", "recurring", 1500, 2, interval="month", trial_days=14)
+    today = due_today(trial)
+    assert today.unit_amount_cents == 0 and today.quantity == 2 and today.trial_days == 14
+    totals = price_lines([today, line(1000)])
+    assert totals.total_cents == 1000
+    assert totals.lines[0].trial_days == 14 and totals.lines[0].line_total_cents == 0
 
 
-def test_split_units_single_is_identity() -> None:
-    lt = price_lines([line(1000)]).lines[0]
-    assert split_units(lt) == [lt]
+def test_due_today_leaves_other_lines_alone() -> None:
+    plain = line(1000)
+    recurring = PricedLine(1, 1, "Pro monthly", "recurring", 1500, 1, interval="month")
+    assert due_today(plain) is plain
+    assert due_today(recurring) is recurring

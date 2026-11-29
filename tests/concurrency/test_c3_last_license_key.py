@@ -89,3 +89,24 @@ def test_c3_many_buyers_few_keys_no_key_assigned_twice(committed_db: None) -> No
         assert sorted(r.key for r in rows) == sorted(pool)
         assert len({r.order_item_id for r in rows}) == 3
         assert s.execute(text("SELECT count(*) FROM jobs WHERE kind = 'license_key_shortage'")).scalar_one() == 3
+
+
+def test_c3_quantity_orders_racing_share_no_key(committed_db: None) -> None:
+    """One item of quantity N takes N keys (license_keys.order_item_id is no longer UNIQUE).
+    Two quantity-2 orders racing for a pool of 3: every key goes to exactly one item, the
+    pool is used up, and exactly one key is reported missing."""
+    fake = make_fake()
+    _, price, pool = setup_pool(3)
+    orders = [committed_order(fake, price_id=price, quantity=2) for _ in range(2)]
+
+    assert race([event for _, event in orders]) == []
+
+    with new_session() as s:
+        items = s.execute(text("SELECT id, quantity FROM order_items")).all()
+        assert sorted(i.quantity for i in items) == [2, 2]  # one item per line, not split
+        rows = s.execute(text("SELECT key, order_item_id FROM license_keys WHERE order_item_id IS NOT NULL")).all()
+        assert sorted(r.key for r in rows) == sorted(pool)
+        assert len(rows) == len({r.key for r in rows}) == 3
+        assert {r.order_item_id for r in rows} <= {i.id for i in items}
+        shortages = s.execute(text("SELECT payload FROM jobs WHERE kind = 'license_key_shortage'")).scalars().all()
+        assert sum(i["missing"] for p in shortages for i in p["items"]) == 1

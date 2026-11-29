@@ -9,12 +9,24 @@ enqueues nothing (C1). Nothing is processed inline: the provider gets its 200 fa
 for a job that runs twice). Otherwise it locks the payment, applies the payment and order
 state machines (stale or duplicate transitions are ignored: C8) and, on success, fulfils the
 order, all in the job's one transaction. Then it marks the event processed.
+
+Saved cards: when payment_intent.succeeded pays an order with recurring lines, or
+setup_intent.succeeded completes a free-trial checkout, the card is saved to payment_methods
+and becomes the user's default before the order is marked paid, so "order.paid" subscribers
+(subscriptions, which read the default card) charge the card entered at checkout. A
+setup_intent.succeeded without a payment method pays nothing and is flagged. The card's
+details come from the provider, fetched by `card_to_save` BEFORE the job locks anything: no
+provider call while holding row locks.
+
+Refunds: charge.refunded (each refund it lists) and refund events (charge.refund.updated,
+refund.created/updated/failed) are reconciled by services/refunds.reconcile.
 """
 
 from datetime import datetime
 from typing import Any
 
 import structlog
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -22,11 +34,11 @@ from app.domain import order_state, payment_state
 from app.domain.payment_state import PaymentStatus
 from app.events import emit
 from app.jobs.queue import enqueue
-from app.payments.provider import WebhookEvent
+from app.payments.provider import CardDetails, PaymentProvider, WebhookEvent
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
 from app.repositories.payments import Payment, StoredEvent
-from app.services import fulfilment
+from app.services import fulfilment, refunds
 
 log = structlog.get_logger()
 
@@ -56,8 +68,50 @@ def receive(session: Session, *, provider: str, event: WebhookEvent) -> bool:
     return event_row is not None
 
 
-def process(session: Session, webhook_event_id: int, *, payment_provider: str, now: datetime) -> None:
-    """Handle one stored event in the caller's transaction (the job's)."""
+SETUP_SUCCEEDED = "setup_intent.succeeded"
+# Events whose object is a refund (charge.refunded's object is the charge, handled apart).
+REFUND_EVENTS = frozenset({"charge.refund.updated", "refund.created", "refund.updated", "refund.failed"})
+
+
+def _payment_method_id(obj: dict[str, Any]) -> str | None:
+    pm = obj.get("payment_method")
+    if isinstance(pm, dict):
+        pm = pm.get("id")
+    return pm if isinstance(pm, str) and pm else None
+
+
+def card_to_save(
+    session: Session, provider: PaymentProvider, webhook_event_id: int, *, payment_provider: str
+) -> CardDetails | None:
+    """The card this event will save, fetched from the provider now, before `process` locks
+    anything. Reads only, then ends its transaction before calling out. None when the event
+    saves no card (already processed, no payment method, an order without recurring lines)."""
+    stored = payments_repo.get_event(session, webhook_event_id)
+    pm: str | None = None
+    if stored is not None and stored.processed_at is None:
+        obj: dict[str, Any] = stored.payload.get("data", {}).get("object", {})
+        candidate = _payment_method_id(obj)
+        if candidate and stored.type == SETUP_SUCCEEDED:
+            pm = candidate
+        elif candidate and stored.type == "payment_intent.succeeded":
+            payment = payments_repo.find_by_provider_id(session, payment_provider, str(obj.get("id", "")))
+            order_id = payment.order_id if payment is not None else _metadata_order_id(obj)
+            if order_id is not None and orders_repo.has_recurring_items(session, order_id):
+                pm = candidate
+    session.commit()
+    return provider.get_payment_method(pm) if pm else None
+
+
+def process(
+    session: Session,
+    webhook_event_id: int,
+    *,
+    payment_provider: str,
+    now: datetime,
+    card: CardDetails | None = None,
+) -> None:
+    """Handle one stored event in the caller's transaction (the job's). `card` is what
+    `card_to_save` fetched for this event, if anything."""
     stored = payments_repo.lock_event(session, webhook_event_id)
     if stored is None:
         log.warning("webhook.missing", webhook_event_id=webhook_event_id)
@@ -76,9 +130,14 @@ def process(session: Session, webhook_event_id: int, *, payment_provider: str, n
             stored=stored,
             provider=payment_provider,
             now=now,
+            card=card,
         )
+    elif stored.type == SETUP_SUCCEEDED:
+        note = _apply_setup_succeeded(session, obj, stored=stored, provider=payment_provider, card=card, now=now)
     elif stored.type == "charge.refunded":
-        _note_refund(session, obj, provider=payment_provider)
+        note = _apply_charge_refunded(session, obj, provider=payment_provider, now=now)
+    elif stored.type in REFUND_EVENTS:
+        note = refunds.reconcile(session, obj, provider=payment_provider, intent_id=None, now=now)
     else:
         log.info("webhook.ignored_type", type=stored.type)
     payments_repo.mark_event_processed(session, webhook_event_id, now=now, note=note)
@@ -169,6 +228,7 @@ def _apply_intent_event(
     stored: StoredEvent,
     provider: str,
     now: datetime,
+    card: CardDetails | None = None,
 ) -> str | None:
     """Apply one intent event. Returns a note for the webhook event when it was flagged."""
     payment = _locked_payment(session, obj, provider=provider)
@@ -244,6 +304,8 @@ def _apply_intent_event(
                 reason="paid_after_cancel",
                 detail={"event_id": stored.event_id},
             )
+        if orders_repo.has_recurring_items(session, order.id):
+            _save_card(session, obj, order=order, provider=provider, card=card)
         fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
     elif new_status == "failed":
         _move_order(session, order, "payment_failed", now=now)
@@ -254,6 +316,117 @@ def _apply_intent_event(
             _move_order(session, order, "cancel", now=now)
     elif new_status in ("processing", "requires_action") and order.status == "failed":
         _move_order(session, order, "retry", now=now)
+    return None
+
+
+MAKE_DEFAULT_ATTEMPTS = 3
+
+
+def _save_card(
+    session: Session, obj: dict[str, Any], *, order: orders_repo.Order, provider: str, card: CardDetails | None
+) -> None:
+    """Save the event's card for the order's user (once) and make it their default.
+
+    Only orders with recurring lines (or a free trial) get here, and the subscriptions track
+    starts the subscription on "order.paid" with the user's default card. So the card the
+    customer just entered at checkout must be that default, even when they already had one:
+    otherwise the subscription, and the first charge after a trial, would go on an older card.
+    Existing subscriptions keep their own payment_method_id and are not affected."""
+    pm = _payment_method_id(obj)
+    if pm is None:
+        log.warning("payment_method.missing", order_id=order.id, object_id=obj.get("id"))
+        return
+    if card is None or card.id != pm:
+        # The job handler always fetches it first; a missing card means it was not fetched,
+        # so fail and let the job retry rather than start a subscription with no card.
+        raise RuntimeError(f"card details for {pm} were not fetched before processing")
+    new_id = payments_repo.insert_payment_method(
+        session,
+        user_id=order.user_id,
+        provider=provider,
+        provider_payment_method_id=pm,
+        brand=card.brand,
+        last4=card.last4,
+        exp_month=card.exp_month,
+        exp_year=card.exp_year,
+    )
+    saved_id = new_id
+    if saved_id is None:
+        existing = payments_repo.find_payment_method(session, pm)
+        if existing is None or existing.user_id != order.user_id or existing.detached:
+            log.warning("payment_method.not_reusable", order_id=order.id, payment_method=pm)
+            return
+        if existing.is_default:
+            log.info("payment_method.already_saved", order_id=order.id)
+            return
+        saved_id = existing.id
+    is_default = _make_default(session, user_id=order.user_id, payment_method_id=saved_id)
+    audit.record(
+        session,
+        action="payment_method.saved" if new_id is not None else "payment_method.made_default",
+        entity_type="payment_method",
+        entity_id=saved_id,
+        after={
+            "user_id": order.user_id,
+            "order_id": order.id,
+            "brand": card.brand,
+            "last4": card.last4,
+            "is_default": is_default,
+        },
+    )
+    log.info("payment_method.saved", order_id=order.id, payment_method_id=saved_id, is_default=is_default)
+
+
+def _make_default(session: Session, *, user_id: int, payment_method_id: int) -> bool:
+    """Another checkout's webhook making a card default for the same user at the same moment
+    loses on the one-default index; retry in a fresh savepoint, which then sees its commit."""
+    for attempt in range(MAKE_DEFAULT_ATTEMPTS):
+        try:
+            with session.begin_nested():
+                return payments_repo.make_default(session, user_id=user_id, payment_method_id=payment_method_id)
+        except IntegrityError:
+            log.info("payment_method.default_race", user_id=user_id, attempt=attempt + 1)
+    return False
+
+
+def _apply_setup_succeeded(
+    session: Session,
+    obj: dict[str, Any],
+    *,
+    stored: StoredEvent,
+    provider: str,
+    card: CardDetails | None,
+    now: datetime,
+) -> str | None:
+    """A free-trial checkout's SetupIntent succeeded: save the card and pay the $0 order."""
+    order_id = _metadata_order_id(obj)
+    order = orders_repo.lock(session, order_id) if order_id is not None else None
+    if order is None:
+        log.warning("webhook.setup_unknown_order", setup_intent_id=obj.get("id"))
+        return None
+    reason: str | None = None
+    customer = obj.get("customer")
+    if order.kind != "checkout" or order.total_cents != 0:
+        reason = "setup_for_charged_order"  # only a $0 order may be paid by saving a card
+    elif customer and customer != orders_repo.contact(session, order.user_id).stripe_customer_id:
+        reason = "setup_customer_mismatch"
+    elif order.status == "canceled":
+        reason = "setup_after_cancel"
+    elif _payment_method_id(obj) is None and order.status == "pending":
+        # A trial with no card would reach its end with nothing to charge.
+        reason = "setup_without_payment_method"
+    if reason is not None:
+        audit.record(
+            session,
+            action="order.needs_review",
+            entity_type="order",
+            entity_id=order.id,
+            after={"reason": reason, "event_id": stored.event_id, "setup_intent_id": obj.get("id")},
+        )
+        log.error("order.needs_review", order_id=order.id, reason=reason)
+        return f"needs_review: {reason}"
+    _save_card(session, obj, order=order, provider=provider, card=card)
+    fulfilment.mark_order_paid(session, order, now=now, payment_id=None)
     return None
 
 
@@ -274,10 +447,28 @@ def _move_order(session: Session, order: orders_repo.Order, event: order_state.O
     log.info("order.status", order_id=order.id, from_status=current, to_status=new_status)
 
 
+def _apply_charge_refunded(session: Session, charge: dict[str, Any], *, provider: str, now: datetime) -> str | None:
+    """charge.refunded: reconcile every refund the charge lists (refunds made in the dashboard
+    get rows of their own; ours are settled once). Newer API versions leave the list out of
+    the charge; then the refund.* events carry each refund, and this one is only noted."""
+    listed = (charge.get("refunds") or {}).get("data")
+    if not isinstance(listed, list):
+        _note_refund(session, charge, provider=provider)
+        return None
+    intent_id = charge.get("payment_intent")
+    intent = intent_id.get("id") if isinstance(intent_id, dict) else intent_id
+    notes = [
+        refunds.reconcile(session, r, provider=provider, intent_id=str(intent) if intent else None, now=now)
+        for r in listed
+        if isinstance(r, dict)
+    ]
+    found = [n for n in notes if n]
+    return "; ".join(found) if found else None
+
+
 def _note_refund(session: Session, charge: dict[str, Any], *, provider: str) -> None:
-    """charge.refunded: payments have no refunded status, so the payment row is unchanged; the
-    refunds track owns refund rows and the order's refund transitions. Here we only record that
-    the provider reported a refund, so it is visible in the audit trail."""
+    """A charge.refunded without its refund list: payments have no refunded status, so only
+    record that the provider reported a refund, visible in the audit trail."""
     intent_id = charge.get("payment_intent")
     payment = payments_repo.lock_by_provider_id(session, provider, str(intent_id)) if intent_id else None
     if payment is None:

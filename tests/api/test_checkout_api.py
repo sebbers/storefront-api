@@ -111,12 +111,15 @@ def test_recurring_line_saves_the_payment_method(shop: TestClient, db: Session, 
     assert fake.saved == [True]
 
 
-def test_license_seats_become_one_item_each(shop: TestClient, db: Session, buyer: int) -> None:
+def test_license_seats_stay_one_item_with_quantity(shop: TestClient, db: Session, buyer: int) -> None:
     _, price = make_product(db, license=True, amount_cents=1000)
     add_to_cart(shop, price, 3)
     order = order_row(db, checkout(shop)["order_number"])
-    rows = db.execute(text("SELECT quantity, line_total_cents FROM order_items WHERE order_id = :o"), {"o": order.id})
-    assert [tuple(r) for r in rows] == [(1, 1000)] * 3
+    rows = db.execute(
+        text("SELECT quantity, line_total_cents, delivers_license_key FROM order_items WHERE order_id = :o"),
+        {"o": order.id},
+    )
+    assert [tuple(r) for r in rows] == [(3, 3000, True)]
     assert order.total_cents == 3000
 
 
@@ -126,6 +129,7 @@ def test_zero_total_order_is_paid_immediately(shop: TestClient, db: Session, buy
     add_to_cart(shop, price)
     body = checkout(shop)
     assert body["status"] == "paid" and body["client_secret"] is None and body["total_cents"] == 0
+    assert body["mode"] == "none"
     order = order_row(db, body["order_number"])
     assert order.paid_at is not None
     assert db.execute(text("SELECT count(*) FROM payments")).scalar_one() == 0
