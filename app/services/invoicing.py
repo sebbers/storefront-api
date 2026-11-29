@@ -458,7 +458,30 @@ def on_order_paid(session: Session, order_id: int) -> bool:
         after={"status": "paid", "order_id": order_id},
     )
     log.info("invoice.paid", invoice_id=invoice.id, order_id=order_id)
+    _invoice_receipt(session, invoice, order_id)
     return True
+
+
+def _invoice_receipt(session: Session, invoice: Invoice, order_id: int) -> None:
+    """fulfilment.mark_order_paid sends no receipt for invoice orders (its SENDS_RECEIPT), so
+    the invoice's receipt goes out here, deduped on fulfilment's key "receipt:<order id>"."""
+    order = orders_repo.get(session, order_id)
+    if order is None:
+        return
+    contact = orders_repo.contact(session, invoice.user_id)
+    enqueue_email(
+        session,
+        to=contact.email,
+        template="invoice_receipt",
+        context={
+            "customer_name": contact.name,
+            "period": str(period_containing(invoice.period_start)),
+            "order_number": order.number,
+            "total": str(Money(order.total_cents, order.currency)),
+            "order_url": f"{get_settings().app_url}/account/orders/{order.number}",
+        },
+        dedupe_key=f"receipt:{order_id}",
+    )
 
 
 # ---------------------------------------------------------------- scheduling

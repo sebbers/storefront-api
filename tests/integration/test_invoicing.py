@@ -140,7 +140,10 @@ def test_run_invoices_usage_and_charges_the_default_card(
         (False, invoice.id),
         (True, None),
     ]
-    assert len(emails(db, "receipt")) == 1
+    # Seam with commerce2: mark_order_paid sends no receipt for invoice orders, so usage's
+    # order.paid handling sends exactly one invoice receipt (and no generic checkout receipt).
+    assert len(emails(db, "invoice_receipt")) == 1
+    assert emails(db, "receipt") == []
     actions = (
         db.execute(
             text("SELECT action FROM audit_log WHERE entity_type = 'invoice' AND entity_id = :i ORDER BY id"),
@@ -191,7 +194,7 @@ def test_invoice_run_twice_creates_one_invoice_and_charges_once(
     (invoice,) = invoices_of(db, user)
     assert fake.count("charge") == 1
     assert len(payments_of(db, invoice.order_id)) == 1
-    assert len(emails(db, "receipt")) == 1
+    assert len(emails(db, "invoice_receipt")) == 1
 
 
 def test_crash_between_charge_and_recording_does_not_double_charge(
@@ -266,7 +269,7 @@ def test_charge_recorded_by_a_webhook_first_is_not_paid_twice(
     )
     assert invoicing.record_charge(db, fake, inv, order, replay, now=AFTER_OCT) == "charged"
     assert len(payments_of(db, order.id)) == 1
-    assert len(emails(db, "receipt")) == 1
+    assert len(emails(db, "invoice_receipt")) == 1
 
 
 # ---------------------------------------------------------------- aggregation and amounts
