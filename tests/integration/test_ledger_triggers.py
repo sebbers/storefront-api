@@ -108,8 +108,14 @@ def test_entries_cannot_be_deleted(db: Session) -> None:
 
 def test_a_transaction_with_entries_cannot_be_deleted(db: Session) -> None:
     pay(db, make_order(db, make_user(db), net_cents=1000), 1000)
-    with pytest.raises(IntegrityError):
+    with pytest.raises(DBAPIError, match="append-only"):  # migration 0010's header trigger
         db.execute(text("DELETE FROM ledger_transactions"))
+
+
+def test_transaction_headers_cannot_be_updated(db: Session) -> None:
+    pay(db, make_order(db, make_user(db), net_cents=1000), 1000)
+    with pytest.raises(DBAPIError, match="append-only"):
+        db.execute(text("UPDATE ledger_transactions SET occurred_at = occurred_at - interval '1 day'"))
 
 
 def test_one_transaction_per_source(db: Session) -> None:

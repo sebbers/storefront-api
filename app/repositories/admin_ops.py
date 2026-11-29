@@ -52,7 +52,7 @@ _ORDER_SUMMARY_COLS = """
 # numbers are substring-only: fuzzy matching on them matches on the shared domain or the
 # "SF-" prefix and floods the results. Each arm can use a trigram GIN index on its own: the number
 # arm orders_number_trgm_idx, the customer arm users_email_trgm_idx / users_name_trgm_idx
-# (BitmapOr) and then orders_user_idx. A single WHERE with OR across the join could not.
+# (BitmapOr) and then orders_user_created_id_idx. A single WHERE with OR across the join could not.
 _ORDER_MATCH = """
     o.id IN (
         SELECT id FROM orders WHERE number ILIKE :contains ESCAPE '\\'
