@@ -4,10 +4,12 @@ Counting happens in SQL (repositories.analytics.experiment_counts); the statisti
 here and in app.domain.experiments, in plain Python, so they can be unit tested against
 hand-computed numbers."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+import structlog
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -16,12 +18,15 @@ from app.errors import AppError, Conflict, NotFound
 from app.repositories import analytics as repo
 from app.repositories.analytics import ExperimentRow
 
+log = structlog.get_logger()
+
 CURRENCY = "USD"
 METHOD = (
     "Conversion = an exposed visitor with an order_paid event at or after assignment and before the experiment "
     "stopped. Each variant is compared with the control by a two-sided two-proportion z-test (pooled standard "
-    "error) and a 95% Wald interval for the difference (unpooled). Not corrected for peeking or multiple "
-    "variants; see docs/decisions/0002-experiment-stats.md."
+    "error) and a 95% Wald interval for the difference (unpooled). The visitor split is checked against the "
+    "weights (chi-square, sample ratio mismatch below p = 0.001 is flagged). Not corrected for peeking or "
+    "multiple variants; see docs/decisions/0002-experiment-stats.md."
 )
 
 
@@ -191,6 +196,60 @@ def ensure_pricing_page(session: Session, *, actor_id: int | None) -> tuple[Expe
     return created, True
 
 
+def seed_pricing_page(session: Session, *, actor_id: int | None, now: datetime) -> tuple[ExperimentRow, bool, bool]:
+    """Make sure the "pricing_page" experiment (control / annual_first, 50/50) exists and is
+    running, for the deployed demo. Idempotent: returns (experiment, created, started).
+
+    - missing: created and started (two audit rows, experiment.create and experiment.start);
+    - draft: started;
+    - running: nothing changes;
+    - stopped: left stopped. A stopped experiment can't restart (its results are frozen), and
+      seeding must never undo an admin's decision; create a new experiment instead.
+    An existing experiment's description and variants are never overwritten either.
+
+    Concurrent calls: the INSERT ... ON CONFLICT lets one create it (the other waits for that
+    commit and inserts nothing), and the row lock serializes the start, so the second caller
+    sees it running and changes nothing."""
+    created_row = repo.insert_experiment(
+        session,
+        key=domain.PRICING_PAGE_KEY,
+        description=domain.PRICING_PAGE_DESCRIPTION,
+        variants=_variants_json(list(domain.PRICING_PAGE_VARIANTS)),
+    )
+    if created_row is not None:
+        audit.record(
+            session,
+            action="experiment.create",
+            entity_type="experiment",
+            entity_id=created_row.id,
+            actor_id=actor_id,
+            after=_snapshot(created_row),
+        )
+        experiment_id = created_row.id
+    else:
+        existing = repo.get_experiment_by_key(session, domain.PRICING_PAGE_KEY)
+        assert existing is not None  # the conflicting row is committed and visible to this statement
+        experiment_id = existing.id
+    current = _get(session, experiment_id, for_update=True)
+    started = False
+    if current.status == "draft":
+        current = repo.set_experiment_status(
+            session, experiment_id, status=domain.next_status(current.status, "start"), at=now
+        )
+        audit.record(
+            session,
+            action="experiment.start",
+            entity_type="experiment",
+            entity_id=experiment_id,
+            actor_id=actor_id,
+            before={"status": "draft"},
+            after={"status": current.status},
+        )
+        started = True
+    session.commit()
+    return current, created_row is not None, started
+
+
 # ---------- Visitors ----------
 
 
@@ -199,24 +258,51 @@ class AssignmentResult:
     experiment_key: str
     variant: str
     recorded: bool
+    throttled: bool = False  # a new exposure was refused by the caller's budget (see assign)
 
 
 def assign(
-    session: Session, *, key: str, visitor_id: str, user_id: int | None, now: datetime, record: bool = True
+    session: Session,
+    *,
+    key: str,
+    visitor_id: str,
+    user_id: int | None,
+    now: datetime,
+    allow_new_exposure: Callable[[], bool] | None = None,
 ) -> AssignmentResult:
-    """The visitor's variant. Running: hash-assign and record the exposure once (only when
-    `record`; the API passes False for a visitor whose cookie it is only now setting). Draft or
-    stopped: everyone sees the control and nothing is stored, so a page can ask for an
-    assignment unconditionally before and after the experiment's run."""
+    """The visitor's variant. Draft or stopped: everyone sees the control and nothing is
+    stored, so a page can ask for an assignment unconditionally before and after the run.
+
+    Running: the variant is a hash of (key, visitor_id), and the FIRST request records the
+    exposure, whether or not the visitor's cookie existed before this request. Recording only
+    on a later request (the stage 1 rule) kept exactly the visitors who came back, and coming
+    back happens after seeing the treatment, so the arms were filtered by an outcome of the
+    treatment itself (post-treatment selection).
+
+    A visitor already recorded keeps their stored variant (no write, no budget used). A new
+    exposure first asks `allow_new_exposure` (the API's per-IP budget, which bounds how far a
+    client minting a fresh visitor id per request can inflate the table); when it says no,
+    the visitor still gets the hash variant but is not counted. The API's budget also refuses
+    that visitor on every later request for the experiment: recording them when they came back
+    after the window would count only throttled visitors who return (returning happens after
+    seeing the variant) and would miss a purchase made on the first visit. With that, the
+    refusal depends only on the IP and arrival time, decided before the variant is shown, so
+    for ordinary traffic it removes visitors from every arm alike. It does not protect against
+    a client that picks its ids to land in one arm; the sample ratio check in the results
+    is the detector for that (docs/decisions/0002)."""
     experiment = repo.get_experiment_by_key(session, key)
     if experiment is None:
         raise NotFound("experiment")
     variants = domain.parse_variants(experiment.variants)
     if experiment.status != "running":
         return AssignmentResult(experiment.key, variants[0].key, recorded=False)
+    existing = repo.get_assignment(session, experiment_id=experiment.id, visitor_id=visitor_id)
+    if existing is not None:
+        return AssignmentResult(experiment.key, existing, recorded=True)
     variant = domain.assign_variant(experiment.key, visitor_id, variants)
-    if not record:
-        return AssignmentResult(experiment.key, variant, recorded=False)
+    if allow_new_exposure is not None and not allow_new_exposure():
+        log.warning("experiments.exposure_throttled", experiment=experiment.key)
+        return AssignmentResult(experiment.key, variant, recorded=False, throttled=True)
     stored = repo.assign_once(
         session, experiment_id=experiment.id, visitor_id=visitor_id, user_id=user_id, variant=variant, at=now
     )
@@ -267,6 +353,22 @@ def compute_results(variants: list[domain.Variant], counts: list[repo.VariantCou
             )
         )
     return out
+
+
+def sample_ratio(stats: list[VariantStats]) -> domain.SampleRatioCheck | None:
+    """Did the visitors split the way the weights say? Pure, on the computed stats."""
+    return domain.sample_ratio_check([s.visitors for s in stats], [s.weight for s in stats])
+
+
+def result_warnings(check: domain.SampleRatioCheck | None) -> list[str]:
+    """Experiment-level warnings for the results page."""
+    if check is None or not check.mismatch:
+        return []
+    return [
+        f"sample ratio mismatch (chi-square p = {check.p_value:.2g}): visitors did not split by the weights, so"
+        " the arms are not comparable and no comparison should be trusted until the cause is found (spoofed or"
+        " lost exposures, a broken assignment path)"
+    ]
 
 
 def results(session: Session, experiment_id: int) -> tuple[ExperimentRow, list[VariantStats]]:

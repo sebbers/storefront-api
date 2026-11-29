@@ -7,8 +7,10 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from structlog.testing import CapturingLogger
 
 from app import ratelimit
+from app.api import events as events_api
 from tests.factories import login, make_user
 
 VID = "visitor-eeeeeeeeeeeeeeee"
@@ -34,7 +36,27 @@ def test_event_sets_visitor_cookie_when_missing(client: TestClient, db: Session)
     assert cookie.startswith(f"sf_vid={body['visitor_id']};")
     assert "Max-Age=31536000" in cookie and "SameSite=lax" in cookie and "HttpOnly" not in cookie
     assert body["accepted"] == 1
+    assert body["visitor_minted"] is True
     assert stored(db) == [(body["visitor_id"], "page_view", None)]
+
+
+def test_missing_cookie_is_logged_as_a_broken_middleware_contract(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logger = CapturingLogger()
+    monkeypatch.setattr(events_api, "log", logger)
+    client.post("/api/v1/events", json={"name": "page_view"}, headers={"User-Agent": "probe/1"})
+    assert [(c.method_name, c.args) for c in logger.calls] == [("warning", ("analytics.visitor_cookie_missing",))]
+    assert logger.calls[0].kwargs == {"path": "/api/v1/events", "invalid_cookie": False, "user_agent": "probe/1"}
+
+
+def test_present_cookie_is_not_logged_or_flagged(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    logger = CapturingLogger()
+    monkeypatch.setattr(events_api, "log", logger)
+    client.cookies.set("sf_vid", VID)
+    res = client.post("/api/v1/events/batch", json={"events": [{"name": "page_view"}]})
+    assert res.json()["visitor_minted"] is False
+    assert logger.calls == []
 
 
 def test_event_reuses_existing_cookie(client: TestClient, db: Session) -> None:
@@ -50,6 +72,7 @@ def test_invalid_cookie_is_replaced(client: TestClient) -> None:
     client.cookies.set("sf_vid", "bad")
     res = client.post("/api/v1/events", json={"name": "page_view"})
     assert res.json()["visitor_id"] != "bad"
+    assert res.json()["visitor_minted"] is True
     assert "sf_vid=" in res.headers["set-cookie"]
 
 
@@ -83,7 +106,7 @@ def test_batch(client: TestClient, db: Session) -> None:
     names = ["page_view", "product_view", "add_to_cart", "checkout_started"]
     res = client.post("/api/v1/events/batch", json={"events": [{"name": n} for n in names]})
     assert res.status_code == 202
-    assert res.json() == {"accepted": 4, "visitor_id": VID}
+    assert res.json() == {"accepted": 4, "visitor_id": VID, "visitor_minted": False}
     assert [r[1] for r in stored(db)] == names
 
 

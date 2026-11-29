@@ -35,9 +35,17 @@ class EventBatchIn(BaseModel):
     events: list[EventIn] = Field(min_length=1, max_length=MAX_BATCH)
 
 
+_MINTED = (
+    "True when the request had no valid sf_vid cookie, so the API minted one and set it on this response. The"
+    " frontend middleware is supposed to set sf_vid before any API call; true from a browser means that contract"
+    " broke"
+)
+
+
 class EventsAccepted(BaseModel):
     accepted: int
     visitor_id: str
+    visitor_minted: bool = Field(description=_MINTED)
 
 
 # ---------- Experiments ----------
@@ -85,14 +93,22 @@ class ExperimentPreset(BaseModel):
     created: bool
 
 
+class ExperimentSeed(BaseModel):
+    experiment: Experiment
+    created: bool = Field(description="This call created the experiment")
+    started: bool = Field(description="This call moved it from draft to running")
+
+
 class Assignment(BaseModel):
     experiment_key: str
     variant: str
     recorded: bool = Field(
-        description="Whether this call counts as an exposure. False when the experiment isn't running (control is"
-        " shown) and on a first request without the sf_vid cookie (the cookie is set; the next call records)"
+        description="Whether this visitor is counted as exposed (recorded on their first request). False when the"
+        " experiment isn't running (control is shown) and when this IP's budget of new exposures is spent (the"
+        " variant is still the visitor's own)"
     )
     visitor_id: str
+    visitor_minted: bool = Field(description=_MINTED)
 
 
 class Comparison(BaseModel):
@@ -123,9 +139,26 @@ class VariantResult(BaseModel):
     warnings: list[str]
 
 
+class SampleRatio(BaseModel):
+    """Sample ratio mismatch check: observed visitors per variant against the weights."""
+
+    expected_visitors: list[float] = Field(description="Per variant, in the order of `variants`")
+    chi_square: float
+    degrees_of_freedom: int
+    p_value: float
+    mismatch: bool = Field(
+        description="p < 0.001: the split doesn't match the weights, so the arms aren't comparable and no"
+        " `significant` result should be trusted"
+    )
+
+
 class ExperimentResults(BaseModel):
     experiment: Experiment
     variants: list[VariantResult]
+    sample_ratio: SampleRatio | None = Field(
+        description="Null until every variant expects at least 5 visitors (too few to test the split)"
+    )
+    warnings: list[str] = Field(description="Experiment-level warnings, e.g. a sample ratio mismatch")
     method: str
 
 

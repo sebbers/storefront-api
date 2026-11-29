@@ -16,8 +16,10 @@ from app.schemas.analytics import (
     ExperimentCreate,
     ExperimentPreset,
     ExperimentResults,
+    ExperimentSeed,
     ExperimentStatus,
     ExperimentUpdate,
+    SampleRatio,
     VariantOut,
     VariantResult,
 )
@@ -80,10 +82,29 @@ def create_experiment(body: ExperimentCreate, db: DB, admin: Admin) -> Experimen
     return to_schema(created)
 
 
-@router.post("/presets/pricing-page", operation_id="adminEnsurePricingPageExperiment", response_model=ExperimentPreset)
+@router.post(
+    "/seed-pricing-page",
+    operation_id="adminSeedPricingPageExperiment",
+    response_model=ExperimentSeed,
+)
+def seed_pricing_page(db: DB, admin: Admin, clock: ClockDep) -> ExperimentSeed:
+    """Make sure the "pricing_page" experiment (control / annual_first, 50/50) exists and is
+    running, so the deployed demo has it. Safe to call repeatedly: creates it if missing,
+    starts it if it's a draft, and leaves a running or stopped one (and its variants) alone.
+    Every change is audited."""
+    experiment, created, started = service.seed_pricing_page(db, actor_id=actor_id(admin), now=clock.now())
+    return ExperimentSeed(experiment=to_schema(experiment), created=created, started=started)
+
+
+@router.post(
+    "/presets/pricing-page",
+    operation_id="adminEnsurePricingPageExperiment",
+    response_model=ExperimentPreset,
+    deprecated=True,
+)
 def ensure_pricing_page(db: DB, admin: Admin) -> ExperimentPreset:
-    """Create the "pricing_page" experiment (control / annual_first, 50/50) as a draft if it
-    doesn't exist yet. Safe to call repeatedly."""
+    """Deprecated: use adminSeedPricingPageExperiment, which also starts it. Creates the
+    "pricing_page" experiment as a draft if it doesn't exist yet. Safe to call repeatedly."""
     experiment, created = service.ensure_pricing_page(db, actor_id=actor_id(admin))
     return ExperimentPreset(experiment=to_schema(experiment), created=created)
 
@@ -143,8 +164,11 @@ def stop_experiment(experiment_id: int, db: DB, admin: Admin, clock: ClockDep) -
 )
 def get_results(experiment_id: int, db: DB, admin: Admin) -> ExperimentResults:
     """Per variant: visitors, conversions, conversion rate, revenue per visitor, and a
-    two-proportion z-test against the control with a 95% interval for the difference."""
+    two-proportion z-test against the control with a 95% interval for the difference. Also a
+    sample ratio mismatch check of the visitor split against the weights: when it fails, the
+    arms are not comparable (e.g. spoofed exposures pushed into one arm) and `warnings` says so."""
     experiment, stats = service.results(db, experiment_id)
+    srm = service.sample_ratio(stats)
     return ExperimentResults(
         experiment=to_schema(experiment),
         variants=[
@@ -173,5 +197,15 @@ def get_results(experiment_id: int, db: DB, admin: Admin) -> ExperimentResults:
             )
             for s in stats
         ],
+        sample_ratio=None
+        if srm is None
+        else SampleRatio(
+            expected_visitors=list(srm.expected),
+            chi_square=srm.chi_square,
+            degrees_of_freedom=srm.degrees_of_freedom,
+            p_value=srm.p_value,
+            mismatch=srm.mismatch,
+        ),
+        warnings=service.result_warnings(srm),
         method=service.METHOD,
     )

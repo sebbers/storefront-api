@@ -92,28 +92,33 @@ def get_order_for_event(session: Session, order_id: int) -> PaidOrder | None:
 CHECKOUT_LOOKBACK = timedelta(days=7)
 
 
+# Module-level so a test can EXPLAIN exactly this statement.
+CHECKOUT_VISITOR_SQL = """
+    SELECT visitor_id
+      FROM events
+     WHERE user_id = :uid
+       AND occurred_at >= :since
+       AND occurred_at <= :paid_at
+       AND name = 'checkout_started'
+     ORDER BY occurred_at DESC, id DESC
+     LIMIT 1
+"""
+
+
 def checkout_visitor_for_user(session: Session, *, user_id: int, paid_at: datetime) -> str | None:
     """The visitor id the user started checkout from: their newest checkout_started event in
     the week before the payment. Used to attach the server-side order_paid event to the same
     visitor, so the funnel's last step lines up with the step before it.
 
     This runs inside the transaction that marks the order paid, so it must stay cheap at a
-    million events. events has no index on user_id; filtering on (name, occurred_at) first
-    uses events_name_time_idx and only reads one week of checkout_started rows."""
+    million events. events_user_idx (user_id, occurred_at) WHERE user_id IS NOT NULL (migration
+    0009) narrows the scan to this one user's week of events, newest first, and the name filter
+    runs on those few rows. Postgres already picks that index for this query, with a custom or
+    a generic plan: the strict `=` on user_id implies the partial index's `user_id IS NOT
+    NULL`, so no extra predicate is needed. The statement is module-level so a test can
+    EXPLAIN it and catch a regression (a rewrite, or an index change, that loses the plan)."""
     return session.execute(
-        text(
-            """
-            SELECT visitor_id
-              FROM events
-             WHERE name = 'checkout_started'
-               AND occurred_at >= :since
-               AND occurred_at <= :paid_at
-               AND user_id = :uid
-             ORDER BY occurred_at DESC, id DESC
-             LIMIT 1
-            """
-        ),
-        {"uid": user_id, "since": paid_at - CHECKOUT_LOOKBACK, "paid_at": paid_at},
+        text(CHECKOUT_VISITOR_SQL), {"uid": user_id, "since": paid_at - CHECKOUT_LOOKBACK, "paid_at": paid_at}
     ).scalar_one_or_none()
 
 
@@ -129,25 +134,21 @@ def insert_order_paid_event(
 ) -> bool:
     """Record order_paid once per order. Returns whether a row was inserted.
 
-    Two deliveries of "order.paid" racing in separate transactions could both pass a NOT EXISTS
-    check, so a transaction-scoped advisory lock keyed on the order serializes them: the second
-    waits for the first to commit, and its INSERT (a fresh READ COMMITTED snapshot) then sees
-    the row. The unique partial index events_order_paid_once (migration 0009) answers the
-    lookup and is the backstop."""
-    session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended('analytics.order_paid:' || CAST(:oid AS text), 0))"),
-        {"oid": order_id},
-    )
+    The unique partial index events_order_paid_once ((properties->>'order_id')) WHERE name =
+    'order_paid' (migration 0009) is the arbiter: ON CONFLICT names the same expression and
+    predicate so Postgres infers that index. Two deliveries racing in separate transactions
+    are handled by the index itself: the second INSERT finds the first one's uncommitted
+    entry, waits for that transaction, and then does nothing if it committed (or inserts if it
+    rolled back). So the advisory lock the stage 1 version took is no longer needed and is
+    gone: it serialized the same thing a second time and cost a lock round trip on every paid
+    order. `properties.order_id` must stay a JSON number written by this function only; the
+    public events API refuses the name order_paid, so a client can't pre-empt an order's row."""
     inserted = session.execute(
         text(
             """
             INSERT INTO events (visitor_id, user_id, name, properties, occurred_at)
-            SELECT :vid, :uid, 'order_paid', CAST(:props AS jsonb), :at
-             WHERE NOT EXISTS (
-                SELECT 1 FROM events
-                 WHERE name = 'order_paid'
-                   AND properties->>'order_id' = :oid_text
-             )
+            VALUES (:vid, :uid, 'order_paid', CAST(:props AS jsonb), :at)
+            ON CONFLICT ((properties->>'order_id')) WHERE name = 'order_paid' DO NOTHING
             RETURNING id
             """
         ),
@@ -155,7 +156,6 @@ def insert_order_paid_event(
             "vid": visitor_id,
             "uid": user_id,
             "props": json.dumps({"order_id": order_id, "kind": kind, "total_cents": total_cents}),
-            "oid_text": str(order_id),
             "at": paid_at,
         },
     ).scalar_one_or_none()
@@ -280,6 +280,15 @@ def set_experiment_status(session: Session, experiment_id: int, *, status: str, 
 
 def delete_experiment(session: Session, experiment_id: int) -> bool:
     return execute_count(session, text("DELETE FROM experiments WHERE id = :id"), {"id": experiment_id}) == 1
+
+
+def get_assignment(session: Session, *, experiment_id: int, visitor_id: str) -> str | None:
+    """The variant already recorded for this visitor, or None. A primary-key lookup."""
+    found = session.execute(
+        text("SELECT variant FROM experiment_assignments WHERE experiment_id = :eid AND visitor_id = :vid"),
+        {"eid": experiment_id, "vid": visitor_id},
+    ).scalar_one_or_none()
+    return None if found is None else str(found)
 
 
 def assign_once(
