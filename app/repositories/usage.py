@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Row, text
+from sqlalchemy import Connection, Row, text
 from sqlalchemy.orm import Session
 
 from app.db import execute_count
@@ -470,18 +470,20 @@ def invoices_awaiting_charge(session: Session, *, period_start: datetime, period
 _CHARGE_LOCK_KEY = "('x' || substr(md5('invoice-charge:' || CAST(:id AS text)), 1, 16))::bit(64)::bigint"
 
 
-def try_charge_lock(session: Session, invoice_id: int) -> bool:
-    """A session-level advisory lock that marks "this process is charging invoice N". Not a
-    row lock: it is held across the provider call without blocking anyone; a second runner
-    that can't take it skips the invoice. It is released by `release_charge_lock`, or by
-    Postgres if the connection dies."""
-    return bool(
-        session.execute(text(f"SELECT pg_try_advisory_lock({_CHARGE_LOCK_KEY})"), {"id": invoice_id}).scalar_one()
-    )
+def try_charge_lock(conn: Connection, invoice_id: int) -> bool:
+    """A session-level advisory lock meaning "this process is charging invoice N", taken on a
+    connection of its own (`conn`, held for the duration). Not a row lock and no open
+    transaction: it is held across the provider call without blocking anyone, and a second
+    runner that can't take it skips the invoice. Released by `release_charge_lock`, or by
+    Postgres when the connection goes away (a crashed process can't leave it behind)."""
+    value = conn.execute(text(f"SELECT pg_try_advisory_lock({_CHARGE_LOCK_KEY})"), {"id": invoice_id}).scalar_one()
+    conn.commit()
+    return bool(value)
 
 
-def release_charge_lock(session: Session, invoice_id: int) -> None:
-    session.execute(text(f"SELECT pg_advisory_unlock({_CHARGE_LOCK_KEY})"), {"id": invoice_id})
+def release_charge_lock(conn: Connection, invoice_id: int) -> None:
+    conn.execute(text(f"SELECT pg_advisory_unlock({_CHARGE_LOCK_KEY})"), {"id": invoice_id})
+    conn.commit()
 
 
 @dataclass(frozen=True)

@@ -180,6 +180,7 @@ class InvoiceRunOut(BaseModel):
     carried_forward: int = Field(description="Customers whose total is below the card minimum: billed next period")
     charged: int
     payment_failed: int
+    processing: int = Field(description="Charges the provider is still processing; its webhook finishes them")
     errors: int = Field(description="Provider errors; those invoices are retried by the next run")
 
 
