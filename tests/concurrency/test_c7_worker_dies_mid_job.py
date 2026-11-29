@@ -4,11 +4,13 @@ rerun neither double-charges nor double-assigns."""
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 from sqlalchemy import text
 
 from app.auth.sessions import CurrentUser
 from app.clock import FrozenClock
 from app.db import new_session
+from app.errors import AppError
 from app.jobs import queue, worker
 from app.jobs.registry import get_handler
 from app.payments.fake import FakeProvider
@@ -16,6 +18,7 @@ from app.payments.provider import PaymentIntent
 from app.repositories import carts as carts_repo
 from app.schemas.common import Address
 from app.services import checkout as checkout_service
+from app.services import idempotency
 from tests.factories import make_product, make_user
 from tests.factories.commerce import add_keys, committed_order, make_fake
 
@@ -89,11 +92,17 @@ class DiesAfterCreatingIntent(FakeProvider):
         intent = super().create_payment_intent(**kwargs)
         if self.die:
             self.die = False
-            raise RuntimeError("process killed after the provider call")
+            raise ProcessKilled
         return intent
 
 
-def test_c7_checkout_retry_after_crash_does_not_double_charge(committed_db: None) -> None:
+class ProcessKilled(BaseException):
+    """Stands in for SIGKILL: nothing after it runs in that request."""
+
+
+def test_c7_checkout_retry_after_crash_does_not_double_charge(
+    committed_db: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fake = DiesAfterCreatingIntent(webhook_secret=make_fake().webhook_secret)
     with new_session() as s:
         _, price = make_product(s, amount_cents=2500)
@@ -102,21 +111,40 @@ def test_c7_checkout_retry_after_crash_does_not_double_charge(committed_db: None
         carts_repo.add_item(s, cart.id, price, 1)
         s.commit()
     user = CurrentUser(user_id, "x@example.com", "X", "customer", True, 0)
+    clock = FrozenClock(datetime.now(UTC))
 
     def attempt() -> Any:
         with new_session() as s:
             return checkout_service.create_checkout(
-                s, fake, user, idempotency_key="c7-checkout-key", address=Address(), now=datetime.now(UTC)
+                s, fake, user, idempotency_key="c7-checkout-key", address=Address(), now=clock.now()
             )
 
-    try:
+    # A real crash never reaches the except/abandon path: the key is left in_progress with
+    # the order committed and checkpointed, and no payments row.
+    with monkeypatch.context() as m:
+        m.setattr(idempotency, "abandon", lambda session, started: None)
+        with pytest.raises(ProcessKilled):
+            attempt()
+    with new_session() as s:
+        key = s.execute(text("SELECT status, response_body FROM idempotency_keys")).one()
+        assert key.status == "in_progress" and key.response_body["checkpoint"]["order_id"]
+        assert not key.response_body.get("resumable")
+        assert s.execute(text("SELECT status FROM carts WHERE user_id = :u"), {"u": user_id}).scalar_one() == (
+            "converted"
+        )
+
+    # While the dead request's lease runs, a retry is told to wait (never a second order).
+    with pytest.raises(AppError) as exc:
         attempt()
-        raise AssertionError("first attempt should have died")
-    except RuntimeError:
-        pass
+    assert exc.value.code == "request_in_progress"
+
+    # After the lease, the retry claims the key and resumes the same order.
+    clock.advance(seconds=int(idempotency.LEASE.total_seconds()) + 1)
     result = attempt()
     assert result.status_code == 201 and result.body["client_secret"]
     assert fake.count("payment_intent") == 1  # same idempotency key "order:<id>:pi": one intent
     with new_session() as s:
         assert s.execute(text("SELECT count(*) FROM orders")).scalar_one() == 1
         assert s.execute(text("SELECT count(*) FROM payments")).scalar_one() == 1
+        assert s.execute(text("SELECT status FROM idempotency_keys")).scalar_one() == "completed"
+    assert attempt().replayed  # and from now on the key replays

@@ -3,7 +3,8 @@
 POST /checkout, in order:
 
 1. Idempotency: `idempotency.begin` (scoped to the user). A completed key replays the stored
-   response; a retry after a failure that happened past step 2 resumes at step 3.
+   response; a retry after a failure that happened past step 2 resumes at step 3, and so does
+   a retry after a process that died outright, once its lease on the key has run out.
 2. ONE transaction: lock the cart (FOR UPDATE), re-price it from active prices, re-validate
    the discount, quote tax, insert the pending order and its item snapshots (C9), mark the
    cart converted, checkpoint the order id on the idempotency key. COMMIT. A $0 order is
@@ -127,23 +128,25 @@ def create_checkout(
             assert order is not None
             log.info("checkout.resumed", order_id=order.id)
         else:
-            order = _create_order(session, user, record_id=begun.record_id, address=address, now=now)
+            order = _create_order(session, user, started=begun, address=address, now=now)
             if order.status == "paid":  # $0: paid and fulfilled in the order transaction
                 body = _response(order, client_secret=None)
-                idempotency.complete(session, begun.record_id, 201, body)
+                idempotency.complete(session, begun, 201, body)
                 session.commit()
                 return CheckoutResult(201, body)
         client_secret = _start_payment(session, provider, order, user)
         body = _response(order, client_secret=client_secret)
-        idempotency.complete(session, begun.record_id, 201, body)
+        idempotency.complete(session, begun, 201, body)
         session.commit()
         return CheckoutResult(201, body)
     except BaseException:
-        idempotency.abandon(session, begun.record_id)
+        idempotency.abandon(session, begun)
         raise
 
 
-def _create_order(session: Session, user: CurrentUser, *, record_id: int, address: Address, now: datetime) -> Order:
+def _create_order(
+    session: Session, user: CurrentUser, *, started: idempotency.Started, address: Address, now: datetime
+) -> Order:
     cart = carts_repo.find_open_user_cart(session, user.id)
     if cart is None:
         raise AppError("cart_empty", "Your cart is empty")
@@ -170,7 +173,7 @@ def _create_order(session: Session, user: CurrentUser, *, record_id: int, addres
         for part in parts:
             orders_repo.insert_item(session, order.id, part, tax_jurisdiction=q.tax.jurisdiction)
     carts_repo.mark_converted(session, cart.id)
-    idempotency.save_checkpoint(session, record_id, {"order_id": order.id})
+    idempotency.save_checkpoint(session, started, {"order_id": order.id}, now=now)
     log.info("checkout.order_created", order_id=order.id, total_cents=order.total_cents)
 
     if order.total_cents == 0:
