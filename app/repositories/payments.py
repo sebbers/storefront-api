@@ -175,13 +175,38 @@ def lock_event(session: Session, webhook_event_id: int) -> StoredEvent | None:
     return StoredEvent(row.id, row.provider, row.event_id, row.type, row.payload, row.processed_at, row.attempts)
 
 
-def mark_event_processed(session: Session, webhook_event_id: int, *, now: datetime) -> None:
+def mark_event_processed(session: Session, webhook_event_id: int, *, now: datetime, note: str | None = None) -> None:
+    """`note` stays in last_error for an event that was handled by flagging it for review."""
     session.execute(
         text(
-            "UPDATE webhook_events SET processed_at = :now, attempts = attempts + 1, last_error = NULL WHERE id = :id"
+            "UPDATE webhook_events SET processed_at = :now, attempts = attempts + 1, last_error = :note WHERE id = :id"
         ),
-        {"now": now, "id": webhook_event_id},
+        {"now": now, "note": note[:4000] if note else None, "id": webhook_event_id},
     )
+
+
+def latest_applied_event_created(
+    session: Session, provider: str, intent_id: str, *, types: list[str], exclude_id: int
+) -> int | None:
+    """The newest provider `created` time (Unix seconds) among the already processed events of
+    `types` for this intent, or None if none carries one. The caller holds the payment lock,
+    so events for one intent are processed one at a time and this read is current."""
+    value = session.execute(
+        text(
+            """
+            SELECT max(CASE WHEN jsonb_typeof(payload->'created') = 'number'
+                            THEN (payload->>'created')::bigint END)
+              FROM webhook_events
+             WHERE provider = :provider
+               AND processed_at IS NOT NULL
+               AND id <> :exclude
+               AND type = ANY(:types)
+               AND payload->'data'->'object'->>'id' = :intent
+            """
+        ),
+        {"provider": provider, "intent": intent_id, "types": types, "exclude": exclude_id},
+    ).scalar()
+    return int(value) if value is not None else None
 
 
 def mark_event_failed(session: Session, webhook_event_id: int, error: str) -> None:

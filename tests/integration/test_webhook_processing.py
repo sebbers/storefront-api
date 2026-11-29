@@ -60,8 +60,17 @@ def buy(shop: TestClient, db: Session, *lines: tuple[int, int]) -> str:
     return str(checkout(shop)["order_number"])
 
 
-def deliver(shop: TestClient, db: Session, fake: FakeProvider, event_type: str, number: str, **extra: Any) -> None:
-    res = send_webhook(shop, fake, event_type, intent_object(db, number, **extra))
+def deliver(
+    shop: TestClient,
+    db: Session,
+    fake: FakeProvider,
+    event_type: str,
+    number: str,
+    *,
+    created: int | None = None,
+    **extra: Any,
+) -> None:
+    res = send_webhook(shop, fake, event_type, intent_object(db, number, **extra), created=created)
     assert res.status_code == 200
     run_jobs(db, kinds={"process_webhook"})
 
@@ -135,7 +144,7 @@ def test_pool_runs_out_order_still_paid_and_admin_alerted(shop: TestClient, db: 
 def test_failed_then_retry_then_succeeded(shop: TestClient, db: Session, fake: FakeProvider) -> None:
     number = buy(shop, db, (make_product(db, amount_cents=2000)[1], 1))
     error = {"code": "card_declined", "message": "Your card was declined."}
-    deliver(shop, db, fake, "payment_intent.payment_failed", number, last_payment_error=error)
+    deliver(shop, db, fake, "payment_intent.payment_failed", number, created=1_000, last_payment_error=error)
     order = order_row(db, number)
     payment = payment_row(db, order.id)
     assert order.status == "failed"
@@ -145,11 +154,11 @@ def test_failed_then_retry_then_succeeded(shop: TestClient, db: Session, fake: F
         "Your card was declined.",
     )
 
-    deliver(shop, db, fake, "payment_intent.processing", number)  # a new card on the same intent
+    deliver(shop, db, fake, "payment_intent.processing", number, created=1_010)  # a new card, later
     assert order_row(db, number).status == "pending"
     assert payment_row(db, order.id).status == "processing"
 
-    deliver(shop, db, fake, "payment_intent.succeeded", number)
+    deliver(shop, db, fake, "payment_intent.succeeded", number, created=1_020)
     assert order_row(db, number).status == "paid"
     assert payment_row(db, order.id).status == "succeeded"
 
@@ -225,18 +234,115 @@ def test_discount_redemption_recorded_on_payment(
     assert calls == [{"discount_id": discount_id, "user_id": order.user_id, "order_id": order.id}]
 
 
-def test_illegal_transition_records_error_and_retries(shop: TestClient, db: Session, fake: FakeProvider) -> None:
-    """Money arriving for a canceled order is not silently accepted: the job fails, the error is
-    kept on the webhook event, and the job will retry (then go dead for an admin to look at)."""
-    number = buy(shop, db, (make_product(db)[1], 1))
+def test_succeeded_for_canceled_payment_is_flagged_not_retried(
+    shop: TestClient, db: Session, fake: FakeProvider
+) -> None:
+    """Money arriving for a canceled payment is not silently accepted, and it doesn't loop the
+    job until it goes dead either: it is processed once, flagged for review in the audit log
+    and on the webhook event, and the order stays canceled with no keys handed out."""
+    product_id, price_id = make_product(db)
+    add_keys(db, product_id, 1)
+    number = buy(shop, db, (price_id, 1))
     db.execute(text("UPDATE orders SET status = 'canceled' WHERE number = :n"), {"n": number})
     db.execute(text("UPDATE payments SET status = 'canceled'"))
     send_webhook(shop, fake, "payment_intent.succeeded", intent_object(db, number))
     (job,) = queue.claim(db, "w", now=datetime.now(UTC))
     handler = get_handler("process_webhook")
     assert handler is not None
-    with pytest.raises(Exception, match="cannot go"):
-        handler(db, job.payload, SystemClock())
+    handler(db, job.payload, SystemClock())  # no exception: nothing to retry
     event = db.execute(text("SELECT processed_at, attempts, last_error FROM webhook_events")).one()
-    assert event.processed_at is None and event.attempts == 1 and "IllegalPaymentTransition" in event.last_error
-    assert order_row(db, number).status == "canceled"
+    assert event.processed_at is not None and event.attempts == 1
+    assert event.last_error == "needs_review: illegal_transition"
+    order = order_row(db, number)
+    assert order.status == "canceled"
+    assert payment_row(db, order.id).status == "canceled"
+    review = db.execute(
+        text("SELECT after FROM audit_log WHERE action = 'payment.needs_review' AND entity_type = 'payment'")
+    ).scalar_one()
+    assert review["reason"] == "illegal_transition" and review["from_status"] == "canceled"
+    assert db.execute(text("SELECT count(*) FROM license_keys WHERE order_item_id IS NOT NULL")).scalar_one() == 0
+
+
+def _reviews(db: Session) -> list[Any]:
+    return list(
+        db.execute(text("SELECT after FROM audit_log WHERE action = 'payment.needs_review' ORDER BY id")).scalars()
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        # The payment row disagrees with the order (an intent edited in the dashboard).
+        ("UPDATE payments SET amount_cents = 100", "amount_mismatch"),
+        ("UPDATE payments SET currency = 'EUR'", "amount_mismatch"),
+    ],
+)
+def test_succeeded_with_wrong_amount_does_not_fulfil(
+    shop: TestClient, db: Session, fake: FakeProvider, change: str, reason: str
+) -> None:
+    product_id, price_id = make_product(db, amount_cents=2500)
+    add_keys(db, product_id, 1)
+    number = buy(shop, db, (price_id, 1))
+    db.execute(text(change))
+    deliver(shop, db, fake, "payment_intent.succeeded", number)
+    order = order_row(db, number)
+    assert order.status == "pending" and order.paid_at is None
+    assert payment_row(db, order.id).status == "succeeded"  # the provider's truth is recorded
+    assert db.execute(text("SELECT count(*) FROM license_keys WHERE order_item_id IS NOT NULL")).scalar_one() == 0
+    assert emails(db, "receipt") == []
+    (review,) = _reviews(db)
+    assert review["reason"] == reason and review["order_id"] == order.id
+    assert db.execute(text("SELECT last_error FROM webhook_events")).scalar_one() == f"needs_review: {reason}"
+
+
+def test_succeeded_event_amount_must_match_order(shop: TestClient, db: Session, fake: FakeProvider) -> None:
+    number = buy(shop, db, (make_product(db, amount_cents=2500)[1], 1))
+    deliver(shop, db, fake, "payment_intent.succeeded", number, amount=2500, amount_received=1200)
+    assert order_row(db, number).status == "pending"
+    (review,) = _reviews(db)
+    assert "event amount 1200" in review["mismatch"]
+
+
+def test_recovered_payment_row_with_wrong_amount_is_flagged(shop: TestClient, db: Session, fake: FakeProvider) -> None:
+    """A missing payments row is rebuilt from the event, but an intent for another amount
+    (e.g. 'order:<id>:pi' reused by another database on a shared test account) pays nothing."""
+    number = buy(shop, db, (make_product(db, amount_cents=2500)[1], 1))
+    order = order_row(db, number)
+    obj = intent_object(db, number, amount=999)
+    db.execute(text("DELETE FROM payments WHERE order_id = :o"), {"o": order.id})
+    send_webhook(shop, fake, "payment_intent.succeeded", obj)
+    run_jobs(db, kinds={"process_webhook"})
+    assert order_row(db, number).status == "pending"
+    assert payment_row(db, order.id).amount_cents == 999
+    assert _reviews(db)[0]["reason"] == "amount_mismatch"
+
+
+def test_canceled_intent_cancels_pending_order(shop: TestClient, db: Session, fake: FakeProvider) -> None:
+    number = buy(shop, db, (make_product(db)[1], 1))
+    deliver(shop, db, fake, "payment_intent.canceled", number)
+    order = order_row(db, number)
+    assert order.status == "canceled" and payment_row(db, order.id).status == "canceled"
+    assert (
+        db.execute(
+            text("SELECT count(*) FROM audit_log WHERE action = 'order.canceled' AND entity_id = :o"), {"o": order.id}
+        ).scalar_one()
+        == 1
+    )
+
+
+def test_canceled_intent_leaves_failed_order_failed(shop: TestClient, db: Session, fake: FakeProvider) -> None:
+    number = buy(shop, db, (make_product(db)[1], 1))
+    deliver(shop, db, fake, "payment_intent.payment_failed", number, created=1_000)
+    deliver(shop, db, fake, "payment_intent.canceled", number, created=1_100)
+    order = order_row(db, number)
+    assert order.status == "failed" and payment_row(db, order.id).status == "canceled"
+
+
+def test_succeeded_for_canceled_order_is_flagged(shop: TestClient, db: Session, fake: FakeProvider) -> None:
+    """An admin canceled the order but the customer's payment still went through."""
+    number = buy(shop, db, (make_product(db)[1], 1))
+    db.execute(text("UPDATE orders SET status = 'canceled' WHERE number = :n"), {"n": number})
+    deliver(shop, db, fake, "payment_intent.succeeded", number)
+    order = order_row(db, number)
+    assert order.status == "canceled" and payment_row(db, order.id).status == "succeeded"
+    assert _reviews(db)[0]["reason"] == "paid_after_cancel"

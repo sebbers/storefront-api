@@ -16,6 +16,14 @@ three rules:
    move to requires_action, processing or succeeded again. `succeeded` and `canceled` are final;
    a `succeeded` for a canceled payment means money moved on something we gave up on, which
    raises so a person looks at it.
+
+Rule 3 alone would let a stale event undo a failure: ACH/SEPA intents report `processing` (t1)
+then `payment_failed` (t2), and if they arrive failed-then-processing the payment would go
+failed -> processing and sit there forever. So `accepts_event` also compares the provider's
+event times (Stripe's `event.created`): an event older than the newest one already applied
+for the same intent is ignored, and a failed payment only moves back to requires_action or
+processing on an event strictly newer than everything applied so far. `succeeded` is always
+accepted: it means money moved, whatever order the events came in.
 """
 
 from typing import Final, Literal
@@ -63,6 +71,25 @@ def next_status(current: PaymentStatus, event: PaymentStatus) -> PaymentStatus:
     if event in IGNORED[current]:
         return current
     raise IllegalPaymentTransition(current, event)
+
+
+def accepts_event(
+    current: PaymentStatus,
+    reported: PaymentStatus,
+    *,
+    event_created: int | None,
+    last_applied_created: int | None,
+) -> bool:
+    """Whether an event may be applied at all, given its time and the newest applied event's
+    time for the same intent (Unix seconds, None when unknown). False means ignore it."""
+    if reported == "succeeded":
+        return True
+    if event_created is not None and last_applied_created is not None and event_created < last_applied_created:
+        return False
+    if current == "failed" and reported in ("requires_action", "processing"):
+        # Reopening a failed attempt needs proof that this event came after the failure.
+        return event_created is not None and (last_applied_created is None or event_created > last_applied_created)
+    return True
 
 
 def from_intent_status(intent_status: str) -> PaymentStatus:

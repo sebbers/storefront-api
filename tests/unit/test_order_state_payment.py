@@ -7,6 +7,8 @@ import pytest
 from app.domain.payment_state import (
     PAYMENT_STATUSES,
     IllegalPaymentTransition,
+    PaymentStatus,
+    accepts_event,
     from_intent_status,
     next_status,
 )
@@ -95,3 +97,38 @@ def test_out_of_order_sequence_ends_succeeded() -> None:
 )
 def test_from_intent_status(intent: str, stored: str) -> None:
     assert from_intent_status(intent) == stored
+
+
+# --- event-time ordering (C8 for sequences without a succeeded) ---------------------------
+
+
+@pytest.mark.parametrize(
+    ("current", "reported", "created", "last", "expected"),
+    [
+        # A stale processing after a newer failure: the failure stands.
+        ("failed", "processing", 100, 200, False),
+        ("failed", "requires_action", 100, 200, False),
+        # Same second as the failure: not proof it came after, so the failure stands.
+        ("failed", "processing", 200, 200, False),
+        # No event time: a failed payment is never reopened on an event we can't place.
+        ("failed", "processing", None, 200, False),
+        ("failed", "processing", None, None, False),
+        # A genuinely newer attempt (a new card) reopens it.
+        ("failed", "processing", 300, 200, True),
+        ("failed", "requires_action", 300, None, True),
+        # Any older non-succeeded event is ignored, whatever the status.
+        ("processing", "failed", 100, 200, False),
+        ("requires_action", "canceled", 100, 200, False),
+        # Newer, equal or unplaceable events go to the state machine as before.
+        ("processing", "failed", 200, 200, True),
+        ("processing", "failed", None, 200, True),
+        ("requires_action", "processing", 300, 200, True),
+        # succeeded always goes through: money moved.
+        ("failed", "succeeded", 100, 200, True),
+        ("processing", "succeeded", None, None, True),
+    ],
+)
+def test_accepts_event_orders_by_event_time(
+    current: PaymentStatus, reported: PaymentStatus, created: int | None, last: int | None, expected: bool
+) -> None:
+    assert accepts_event(current, reported, event_created=created, last_applied_created=last) is expected
