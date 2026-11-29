@@ -69,10 +69,10 @@ def test_parallel_wrong_passwords_cannot_race_past_lockout() -> None:
     results = run_parallel(10, guess)
     assert sorted(results) == ["account_locked"] * 5 + ["invalid_credentials"] * 5
     with new_session() as s:
-        # 5 real failures; the 5 refused while locked are audited instead of counted.
+        # 5 real failures; the 5 refused while locked are logged, not counted or audited.
         assert s.execute(text("SELECT count(*) FROM login_attempts")).scalar_one() == 5
         locked = text("SELECT count(*) FROM audit_log WHERE action = 'auth.login_locked'")
-        assert s.execute(locked).scalar_one() == 5
+        assert s.execute(locked).scalar_one() == 0
 
 
 @pytest.mark.usefixtures("committed_db")

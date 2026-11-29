@@ -28,9 +28,9 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+import structlog
 from sqlalchemy.orm import Session
 
-from app import audit
 from app.auth import passwords
 from app.auth import sessions as auth_sessions
 from app.auth.sessions import create_session, revoke_all_for_user
@@ -48,6 +48,8 @@ CHANGE_EMAIL_TTL = timedelta(hours=24)
 # forgot-password never answers faster than this, so the extra INSERTs for a known email don't
 # show up as a timing difference. Comfortably above the known-email path's normal cost.
 FORGOT_PASSWORD_MIN_SECONDS = 0.2
+
+log = structlog.get_logger()
 
 # Indirection so tests can observe the padding without waiting for it.
 _monotonic = time.monotonic
@@ -181,16 +183,11 @@ def login(session: Session, *, email: str, password: str, ctx: ClientContext, no
 
     failures = repo.recent_failures(session, email, since=now - timedelta(minutes=settings.login_lockout_minutes))
     if failures >= settings.login_max_failures:
-        # Recorded, but not as a failure: the lock must lift login_lockout_minutes after the
-        # failures that caused it, however many refused attempts arrive meanwhile.
-        audit.record(
-            session,
-            action="auth.login_locked",
-            entity_type="login_email",
-            entity_id=None,
-            after={"email": email, "ip": ctx.ip, "at": now.isoformat()},
-        )
-        session.commit()
+        # Logged, not recorded as a failure (the lock must lift login_lockout_minutes after the
+        # failures that caused it) and not written to the append-only audit log, which an
+        # unauthenticated caller could otherwise grow without bound.
+        log.warning("auth.login_locked", email=email, ip=ctx.ip)
+        session.commit()  # ends the transaction, releasing the per-email advisory lock
         raise AppError(
             "account_locked",
             f"Too many failed attempts. Try again in {settings.login_lockout_minutes} minutes or reset your password.",

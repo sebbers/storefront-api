@@ -209,7 +209,7 @@ def test_lockout_lifts_on_time_despite_attempts_while_locked(db: Session) -> Non
         "bo@example.com"
     )
     audited = db.execute(text("SELECT count(*) FROM audit_log WHERE action = 'auth.login_locked'")).scalar_one()
-    assert audited == 14
+    assert audited == 0
 
 
 def test_fresh_real_failures_after_unlock_lock_again(db: Session) -> None:
