@@ -109,7 +109,7 @@ def record_redemption(session: Session, *, discount_id: int, user_id: int, order
     paid order). Idempotent per order."""
     # Serialize every redemption of this discount on its row lock. The per-customer count below
     # is a new statement, so under READ COMMITTED it sees a competing payment's committed row.
-    found = repo.lock(session, discount_id)
+    found = repo.lock_for_redemption(session, discount_id)
     if found is None:  # orders.discount_id is a foreign key; kept for safety
         log.warning("discount.redemption_missing_discount", discount_id=discount_id, order_id=order_id)
         return False

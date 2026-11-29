@@ -97,6 +97,17 @@ def lock(session: Session, discount_id: int) -> Discount | None:
     return _discount(row) if row is not None else None
 
 
+def lock_for_redemption(session: Session, discount_id: int) -> Discount | None:
+    """FOR NO KEY UPDATE: serializes redemptions of one discount with each other and with
+    claim_slot, but stays compatible with the FOR KEY SHARE that inserting an order with this
+    discount_id takes. A $0 checkout inserts the order and redeems in one transaction, so a
+    FOR UPDATE here deadlocks two concurrent free checkouts with the same code."""
+    row = session.execute(
+        text(f"SELECT {_COLUMNS} FROM discounts WHERE id = :id FOR NO KEY UPDATE"), {"id": discount_id}
+    ).one_or_none()
+    return _discount(row) if row is not None else None
+
+
 def find_by_code(session: Session, code: str) -> Discount | None:
     """Case-insensitive (the column is citext)."""
     row = session.execute(text(f"SELECT {_COLUMNS} FROM discounts WHERE code = :code"), {"code": code}).one_or_none()
