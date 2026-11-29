@@ -6,44 +6,66 @@ track can't add: the DDL is collected at the end for the integrator.
 ## Setup
 
 - **Data:** `scripts/load_test_data.py --scale 2`: 200,000 customers, 2,000,000 orders over two
-  years (2.8M items, 2M payments, 60k refunds), 40,000 subscriptions, 4,000,000 events, 950k
-  jobs, 1.96M ledger transactions / 4.87M entries. 18.9M rows, 4.2 GB, generated in 325 s
-  (scale 1 takes 155 s). Scale 2 is the largest I ran: it keeps a full regenerate under six
-  minutes, and every query below already shows its asymptotic behaviour at this size.
-- **Machine:** Apple M2 Pro (12 cores), 16 GB, PostgreSQL 19.0 (Homebrew) with stock settings
-  (`shared_buffers` 128MB, `work_mem` 4MB). `VACUUM (ANALYZE)` after loading.
-- **Method:** a harness runs the app's own functions (`catalog_service.list_public_products`,
-  `orders_repo.list_for_user`, `metrics_service.dashboard`, the `/metrics` job collector),
-  captures every statement *with its bound parameters* at the DBAPI layer, and runs
-  `EXPLAIN (ANALYZE, BUFFERS)` on exactly that. Times are the best of three warm runs.
-  The admin order search (ops track, not on main yet) and the ledger trial balance (ledger
-  track) use the representative SQL shown in their sections.
+  years (2.8M items, 2M payments, 60k refunds), 40,000 subscriptions, 4,000,000 events (800k
+  of them `order_paid`, a uniform sample of paid orders), 950k jobs, 1.96M ledger transactions
+  / 4.87M entries. 18.9M rows, 4.2 GB, generated in 378 s. Scale 2 is the largest I ran: a
+  full regenerate stays near six minutes, and every query below already shows its asymptotic
+  behaviour at this size.
+- **Machine:** Apple M2 Pro (12 cores), 16 GB. **PostgreSQL 17.12** (Homebrew), the major
+  version production (Fly Managed Postgres 17) and CI run, with stock settings
+  (`shared_buffers` 128MB, `work_mem` 4MB, 2 parallel workers per gather). `VACUUM (ANALYZE)`
+  after loading.
+- **Method:** a harness runs the code's own query functions, captures every statement *with
+  its bound parameters* at the DBAPI layer, and runs `EXPLAIN (ANALYZE, BUFFERS)` on exactly
+  that. Times are the best of three warm runs. On main: `catalog_service.list_public_products`,
+  `orders_repo.list_for_user`, every `app/repositories/analytics.py` query the dashboard runs,
+  the `/metrics` job collector. Not on main yet, measured from the tracks' branches as they
+  stand: the ops track's `admin_ops.search_orders` (agent/ops at e5fbc83) and the ledger
+  track's `ledger.account_balances` (agent/ledger at 92d0069). If either query changes before
+  it merges, re-run its rows.
 - **After** = the indexes and statistics in "Proposed DDL", created in that database only,
-  plus query rewrites measured on the same data and checked to return identical results.
+  plus query rewrites measured on the same data and checked to return identical results (30,
+  365 and 730-day ranges).
+
+**Version history of this doc.** A first run used PostgreSQL 19.0 and an older generator that
+gave `order_paid` events only to the oldest paid orders (so recent funnels had almost no last
+step) and put some cancellations in the future. Everything below was re-measured on 17 with
+the fixed generator. The PG 19 column in the summary is that first run, kept so the
+difference is visible. None of the PG 17 plans uses anything newer than 17: the "Index
+Searches" lines in the PG 19 plans (skip scan, new in 18) don't appear, and no conclusion
+depended on them. Plan excerpts marked "(PG 17)" are from this run; the unmarked ones are from
+the first run, and their PG 17 plans have the same node shapes (checked: revenue by day
+before and after, top products after, active subscriptions, job gauges, catalog), with the PG
+17 timings in the tables.
 
 ## Summary
 
-| Query | Before | After | What changed |
-|---|---:|---:|---|
-| Catalog: category page (24 products + prices + first images) | 0.15 ms | 0.15 ms | nothing needed (4 queries, all index scans) |
-| Catalog: search "pixel studio" | 0.36 ms | 0.35 ms | nothing needed (trigram GIN) |
-| Account orders, typical customer (8 orders) | 0.02 ms | 0.02 ms | nothing needed |
-| Account orders, heaviest customer (4,389 orders), page 1 / page 100 | 0.04 ms | 0.04 ms | fine with custom plans |
-| Account orders, heaviest customer, page 200 under a generic plan | 5.6 ms | **0.05 ms** | next-page statement without the `IS NULL OR` + `(user_id, created_at DESC, id DESC)` |
-| Admin metrics: revenue by day, 30 days | 73 ms | **15 ms** | partial covering index on `paid_at` |
-| Admin metrics: revenue by day, 365 days | 522 ms | **94 ms** | expression statistics (no more spilling sort) + index |
-| Admin metrics: active subscriptions by day, 30 / 365 days | 304 / 3,280 ms | **41 / 43 ms** | rewrite: running sum of deltas instead of days x intervals |
-| Admin metrics: top products, 30 days | 220 ms | **93 ms** | covering index on `order_items (order_id)` |
-| Admin metrics: top products, 365 days | 882 ms | 760 ms | needs a rollup (below) |
-| Admin metrics: funnel, 30 / 365 days | 234 / 7,260 ms | 210 / **2,266 ms** | `COLLATE "C"` on visitor_id (1,940 ms with work_mem 64MB too) |
-| Admin metrics: MRR, churn, refunds | 10 / 35 / 4 ms | same | nothing needed |
-| Admin order search, rare email / rare order number / no match | 645 / 635 / 561 ms | **6 / 0.04 / 0.03 ms** | rewrite: exact-number lookup, index-driven branches instead of OR across a join |
-| Admin order search, common name ("hopper", 10% of customers) | 0.7 ms | 0.7 ms | keep the recency walk for dense matches (adaptive) |
-| `/metrics` scrape: job counts by kind and status | 19 ms | **0.07 ms** | partial index for dead jobs |
-| Ledger trial balance (4.87M entries) | 292 ms | 284 ms | needs stored balances (below) |
+| Query (PG 17) | Before | After | What changed | PG 19 run (before / after) |
+|---|---:|---:|---|---|
+| Catalog: category page (24 products + prices + first images) | 0.12 ms | 0.11 ms | nothing needed (4 queries, all index scans) | 0.15 / 0.15 |
+| Catalog: search "pixel studio" | 0.36 ms | 0.38 ms | nothing needed (trigram GIN) | 0.36 / 0.35 |
+| Account orders, typical customer (8 orders) | 0.03 ms | 0.02 ms | nothing needed | 0.02 / 0.02 |
+| Account orders, heaviest customer (4,389 orders), page 1 | 0.04 ms | 0.03 ms | fine with custom plans | 0.04 / 0.04 |
+| Account orders, heaviest customer, page 200 under a generic plan | 10.3 ms | **0.04 ms** | next-page statement without the `IS NULL OR` + `(user_id, created_at DESC, id DESC)` | 5.6 / 0.05 |
+| Admin metrics: revenue by day, 30 days | 248 ms | **15 ms** | partial covering index on `paid_at` | 73 / 15 |
+| Admin metrics: revenue by day, 365 days | 565 ms | **100 ms** | expression statistics (no more spilling sort) + index | 522 / 94 |
+| Admin metrics: active subscriptions by day, 30 / 365 days | 309 / 3,162 ms | **46 / 51 ms** | rewrite: running sum of deltas instead of days x intervals | 304 / 3,280 -> 41 / 43 |
+| Admin metrics: top products, 30 days | 461 ms | **109 ms** | covering index on `order_items (order_id)` | 220 / 93 |
+| Admin metrics: top products, 365 days | 1,221 ms | 1,042 ms | needs a rollup (below) | 882 / 760 |
+| Admin metrics: funnel, 30 / 365 days | 1,180 / 8,058 ms | **260 / 2,567 ms** | `COLLATE "C"` on visitor_id | 234 / 7,260 -> 210 / 2,266 (old generator) |
+| Admin metrics: MRR, churn (30 d), refunds (30 d) | 12 / 39 / 3 ms | same | nothing needed | 10 / 35 / 4 |
+| Admin order search (ops track's query): rare email | 13 ms | 13 ms | already index-driven | (hand-written SQL: 645 -> 6) |
+| Admin order search: a whole order number | 54 ms | **0.3 ms** | exact-number shortcut on the unique index | (0.04) |
+| Admin order search: number fragment / no match | 0.8 / 0.08 ms | same | nothing needed | |
+| Admin order search: common name ("hopper", 10% of customers), newest first / by relevance | 780 / 1,156 ms | **~1-23 ms** newest first | adaptive: recency walk when matches are dense | (0.7) |
+| `/metrics` scrape: job counts by kind and status | 24 ms | **0.15 ms** | partial index for dead jobs | 19 / 0.07 |
+| Ledger trial balance (ledger track's query, 4.87M entries): all time / as of a date | 429 / 1,301 ms | 418 / 1,254 ms | needs stored balances (below) | 292 / 638 (hand-written SQL) |
 
-The whole 365-day dashboard (seven queries) goes from 12.0 s to 3.2 s with the DDL and the
-two analytics rewrites, and the 30-day view (the default) from 0.89 s to 0.41 s.
+The 30-day dashboard (the default view, seven queries) goes from 2.3 s to 0.49 s on PG 17
+with the DDL and the two analytics rewrites; the 365-day view from about 13 s to 3.8 s. On 17,
+several "before" numbers are slower than on 19 (revenue 30 d: 248 vs 73 ms; top products,
+funnel), because 17 picks a parallel seq scan plus sort where 19 found a cheaper path; the
+"after" plans are the same shape on both, so the DDL matters more on the version we run.
 
 ## Catalog listing and search
 
@@ -82,11 +104,11 @@ be folded. Forcing that (`plan_cache_mode = force_generic_plan`) on page 200 of 
 customer:
 
 ```
-Index Scan using orders_user_idx on orders o (actual time=5.503..5.515 rows=22)
+Index Scan using orders_user_idx on orders o (actual time=9.1..10.2 rows=21)
   Index Cond: (user_id = $1)
   Filter: (($2 IS NULL) OR (ROW(created_at, id) < ROW($2, $3)))
   Rows Removed by Filter: 4001
-Execution Time: 5.591 ms
+Execution Time: 10.26 ms           (PG 17; 5.6 ms on 19)
 ```
 
 Cost grows with page depth (linear in a customer's order count). Not urgent at 4k orders.
@@ -97,9 +119,10 @@ order matches the sort exactly, so the row comparison becomes an index condition
 page, still forcing the generic plan:
 
 ```
-Index Scan using orders_user_created_id_idx on orders o (actual time=0.009..0.038 rows=21)
+Index Scan using orders_user_created_id_idx on orders o (actual time=0.007..0.035 rows=21)
   Index Cond: ((user_id = $1) AND (ROW(created_at, id) < ROW($2, $3)))
-Execution Time: 0.050 ms
+  SubPlan 1 -> Index Only Scan using order_items_order_product_idx (loops=21)  Heap Fetches: 0
+Execution Time: 0.044 ms           (PG 17)
 ```
  The same
 `CAST(:x AS ...) IS NULL OR ...` pattern in `search_products` is harmless while the catalog is
@@ -115,7 +138,7 @@ groups, and picks Sort + GroupAggregate, which spills:
 GroupAggregate (rows=365) Group Key: ((paid_at AT TIME ZONE 'UTC'))::date   -- estimated 1,367,222
   ->  Sort  Sort Method: external merge  Disk: 36232kB
         ->  Seq Scan on orders o (actual rows=1423488)  Rows Removed by Filter: 576512
-Execution Time: 521.8 ms
+Execution Time: 521.8 ms          (PG 19 run; PG 17: 565 ms, and 248 ms for 30 days)
 ```
 
 After `CREATE STATISTICS orders_paid_day_stats ON ((paid_at AT TIME ZONE 'UTC')::date)` the
@@ -127,7 +150,7 @@ Finalize GroupAggregate (rows=365)
   ->  Gather Merge -> Partial HashAggregate  Batches: 1  Memory Usage: 97kB
         ->  Parallel Index Only Scan using orders_paid_at_idx on orders o (rows=474496 x3)
               Index Cond: ((paid_at >= ...) AND (paid_at < ...))   Heap Fetches: 0
-Execution Time: 93.5 ms      (30 days: 72.5 ms -> 14.7 ms, same plan shape)
+Execution Time: 93.5 ms      (PG 17: 100 ms; 30 days 15 ms; same plan shape on both)
 ```
 
 `orders_paid_at_idx` is partial (`WHERE paid_at IS NOT NULL`: pending and failed orders never
@@ -143,14 +166,15 @@ days x intervals that no index can help:
 Nested Loop Left Join (actual rows=10242322)  Rows Removed by Join Filter: 4356948
   ->  Function Scan on generate_series d (rows=365)
   ->  Materialize (rows=39998 loops=365)
-Execution Time: 3279.4 ms (365 days), 304 ms (30 days)
+Execution Time: 3162 ms (365 days), 309 ms (30 days)      (PG 17)
 ```
 
 Rewrite (for the analytics track, `app/repositories/analytics.py`): count the intervals
 paying at the start of the range once, then add +1 on the day an interval starts and -1 on
 the day it ends, as a running sum over the days. One pass over the intervals plus one over
-the days: **43 ms for 365 days, 41 ms for 30**, and results identical to the current query
-for 30, 365 and 730-day ranges on this data (day boundaries included: an interval starting
+the days: **51 ms for 365 days, 46 for 30** on PG 17, and results identical to the current query
+for 30, 365 and 730-day ranges on this data, now with cancellations spread over two years
+rather than all in the last month (day boundaries included: an interval starting
 exactly at a day's end counts for that day, one ending exactly then doesn't).
 
 ```sql
@@ -184,17 +208,18 @@ SELECT days.day, (SELECT n FROM base) + sum(coalesce(p.d, 0)) OVER (ORDER BY day
 
 ## Admin metrics: top products
 
-Before (30 days): parallel seq scans of `orders` and `order_items`, hash join, 220 ms. After,
+Before (30 days): parallel seq scans of `orders` and `order_items`, hash join, 461 ms on PG 17
+(220 on 19). After,
 a nested loop of two index-only scans:
 
 ```
 Nested Loop (rows=71241 x3)
   ->  Parallel Index Only Scan using orders_paid_at_idx on orders o   Heap Fetches: 0
   ->  Index Only Scan using order_items_order_product_idx on order_items oi (loops=152409)  Heap Fetches: 0
-Execution Time: 92.9 ms
+Execution Time: 109 ms      (PG 17; 93 ms on 19)
 ```
 
-At 365 days (1.4M paid orders, 2M lines) it is still 760 ms: the work is aggregating two
+At 365 days (1.4M paid orders, 2M lines) it is still 1,042 ms (760 on 19): the work is aggregating two
 million lines, and `work_mem` 64MB made it slower (1.5 s: the planner dropped parallelism).
 The right fix when the dashboard's yearly view matters is a daily rollup,
 `daily_product_sales (day, product_id, units, orders, revenue_cents)`, maintained by the
@@ -204,89 +229,55 @@ the dashboard then sums at most 365 x 200 rows. That's a schema change (see open
 ## Admin metrics: funnel
 
 365 days: 2.7M events. The CTE is scanned four times and every step sorts or hashes
-`visitor_id` (text) under the database collation, with 4MB of work_mem:
+`visitor_id` (text) under the database collation, with 4MB of work_mem, so the sorts spill
+(external merge, tens of MB on disk per step). With the fixed generator the last step is no
+longer nearly empty, so these numbers replace the first run's:
 
-```
-CTE carted -> GroupAggregate -> Merge Join
-                ->  Sort  Sort Key: prev.visitor_id  Sort Method: external merge  Disk: 21808kB (2.3 s)
-                ->  Sort  Sort Key: e.visitor_id     Sort Method: external merge  Disk: 12472kB
-Execution Time: 7260.3 ms
-```
+| Range (PG 17) | as is | `visitor_id COLLATE "C"` in `scoped` | steps (identical either way) |
+|---|---:|---:|---|
+| 30 days | 1,180 ms | **260 ms** | 149,210 / 7,508 / 568 / 268 |
+| 365 days | 8,058 ms | **2,567 ms** | 531,889 / 167,403 / 35,446 / 18,460 |
 
-Two cheap changes, measured with identical results (532,185 / 167,220 / 35,404 / 1,441):
-
-| Variant | 365 days |
-|---|---:|
-| as is | 7,063 ms |
-| `SELECT visitor_id COLLATE "C" AS visitor_id ...` in `scoped` | **2,266 ms** |
-| `SET LOCAL work_mem = '64MB'` for the dashboard transaction | 1,940 ms |
-| both | 1,939 ms |
-
-`COLLATE "C"` is the better default (no memory knob; visitor ids are opaque tokens, so
-byte order is all the grouping needs). The 30-day funnel is ~210 ms either way (its sorts
-fit in memory). Events
-already have `events_name_time_idx`, which the 30-day range uses; the 365-day range rightly
-seq-scans.
+(The first run, whose 365-day funnel ended at 1,441 paid visitors, measured 7,063 -> 2,266 ms;
+the share saved is the same, about two thirds, because the cost is in the first three steps.)
+`COLLATE "C"` is the right default (no memory knob; visitor ids are opaque tokens, so byte
+order is all the grouping needs). `SET LOCAL work_mem = '64MB'` for the dashboard
+transaction saved a further ~15% on the first run; not needed for the default 30-day view.
+Events already have `events_name_time_idx`, which the 30-day range uses; the 365-day range
+rightly seq-scans.
 
 ## Admin order search
 
-`GET /admin/orders?q=` searches order number, customer email and name (SPEC). The obvious
-query puts an OR across the join, so no trigram index can be used:
+Measured on the ops track's own query, `admin_ops.search_orders` from agent/ops (e5fbc83), not
+on main yet, with `limit=51` (a page of 50 plus the has-more row) and no other filters. That
+query already does what the first run of this doc recommended: the match is
+`o.id IN (number arm UNION customer arm)`, so each arm uses its own trigram index
+(`orders_number_trgm_idx`; `users_email_trgm_idx` / `users_name_trgm_idx` in a BitmapOr, then
+`orders_user_idx`), never an OR across the join.
 
-```sql
-SELECT ... FROM orders o JOIN users u ON u.id = o.user_id
- WHERE (o.number ILIKE :q OR u.email::text ILIKE :q OR u.name ILIKE :q) AND (... status ...)
- ORDER BY o.created_at DESC, o.id DESC LIMIT 50
-```
+| Term (PG 17) | newest first | by relevance | plan |
+|---|---:|---:|---|
+| a customer's whole email (3 orders) | 13 ms | 13 ms | users trigram BitmapOr (13 ms of it: `name % :q` and `:q <% name` on a long term) |
+| a whole order number (`LT…-1052779`) | 54 ms | 53 ms | `orders_number_trgm_idx`: every number shares the prefix, so its trigrams are unselective |
+| a fragment of a number (`1052779`) | 0.8 ms | 0.9 ms | trigram index |
+| no match | 0.08 ms | 0.08 ms | both arms empty |
+| a common name, "hopper" (10% of customers, 202k orders) | 780 ms | 1,156 ms | every matching order collected, hashed, sorted (external merge), then the top 51 |
 
-Its cost depends on how common the term is. For a common term it walks
-`orders_created_idx` backwards and stops at 50 hits (0.7 ms). For a rare term (one
-customer's email, one order number, a typo) it reads all 2M orders:
+The proposed DDL doesn't change these (the ops query uses no index from it). Two changes for
+the ops track, measured:
 
-```
-Parallel Hash Join  Join Filter: ((o.number ~~* '%loadd046fb.123456@%') OR ((u.email)::text ~~* ...) OR ...)
-  Rows Removed by Join Filter: 666665 (x3)
-  ->  Parallel Seq Scan on orders o (rows=666666 x3)
-Execution Time: 644.5 ms (rare email), 634.5 ms (rare number), 560.5 ms (no match)
-```
+1. **A whole order number** (`^SF-\d+$`, or the load-test `LT…-n` form): `WHERE number = :q`
+   on the unique index, 0.3 ms instead of 54, then skip the trigram search.
+2. **Dense matches.** When the term matches many customers, collecting every matching order
+   first is the cost. Probe with a capped count,
+   `SELECT count(*) FROM (SELECT 1 FROM users WHERE email::text ILIKE :contains OR name ILIKE :contains LIMIT 1001) t`
+   (7 ms for "hopper", 14 ms for a rare email), and above ~1,000 customers walk orders newest
+   first and stop at 51 hits (the join with OR: **1 ms warm, 23 ms cold** for "hopper").
+   Relevance sort on a dense term has no cheap plan: it must score every match. Either cap it
+   (relevance only over the first N hits) or say in the UI that a broad term sorts by date.
 
-That grows linearly with the orders table. Index-driven branches fix the rare case: orders
-whose number matches (`orders_number_trgm_idx`), unioned with the 50 newest orders of each
-customer whose email or name matches (`users_*_trgm_idx`, then `orders_user_idx`):
-
-```sql
-WITH by_number AS (
-    SELECT id, created_at FROM orders WHERE number ILIKE :q ORDER BY created_at DESC, id DESC LIMIT 50
-),
-by_customer AS (
-    SELECT o.id, o.created_at
-      FROM users u
-      CROSS JOIN LATERAL (SELECT id, created_at FROM orders o
-                           WHERE o.user_id = u.id AND (CAST(:status AS text) IS NULL OR o.status = :status)
-                           ORDER BY created_at DESC, id DESC LIMIT 50) o
-     WHERE u.email::text ILIKE :q OR u.name ILIKE :q
-),
-hits AS (SELECT id, created_at FROM by_number UNION SELECT id, created_at FROM by_customer)
-SELECT ... FROM (SELECT id FROM hits ORDER BY created_at DESC, id DESC LIMIT 200) h
-  JOIN orders o ON o.id = h.id JOIN users u ON u.id = o.user_id
- WHERE (CAST(:status AS text) IS NULL OR o.status = :status)
- ORDER BY o.created_at DESC, o.id DESC LIMIT 50
-```
-
-Rare email **5.9 ms**, a fragment of an order number **49 ms** (every number shares the
-`SF-`/`LT…-` prefix, so its trigrams are unselective), no match **0.03 ms**. But a term matching 20,000 customers
-costs 1.2 s this way, where the OR query took 0.7 ms. So the recommendation for the ops track
-is adaptive, decided by one cheap probe:
-
-1. A term that is a whole order number (`^SF-\d+$`): `WHERE number = :q` on the unique
-   index (0.04 ms), no trigram search.
-2. Otherwise count matching customers, capped:
-   `SELECT count(*) FROM (SELECT 1 FROM users WHERE email::text ILIKE :q OR name ILIKE :q LIMIT 1001) t`
-   (0.01-5.7 ms on this data).
-3. Up to 1,000 matching customers: the index-driven query above. More than that: the matches
-   are dense, so the recency walk (the OR query) finds 50 within the first few thousand rows.
-4. Require at least 3 characters (trigrams need them); shorter terms only filter by status
-   and date.
+Require at least 3 characters (trigrams need them); shorter terms only filter by status and
+date.
 
 ## /metrics: job queue gauges
 
@@ -296,25 +287,28 @@ none, so each scrape scanned all 950k mostly-succeeded jobs:
 
 ```
 Parallel Seq Scan on jobs jobs_2  Filter: (status = 'dead')  Rows Removed by Filter: 316743 (x3)
-Execution Time: 19.3 ms
+Execution Time: 19.3 ms          (both queries: 24 ms on PG 17)
 ```
 
 With `jobs_dead_idx ON jobs (kind) WHERE status = 'dead'`: an index-only scan of the dead
-jobs alone, **0.07 ms**, independent of how many jobs have ever run. The oldest-due-job query
+jobs alone, **0.15 ms** for both queries on PG 17, independent of how many jobs have ever run. The oldest-due-job query
 uses `jobs_ready_idx` (0.07 ms) already. Longer term, succeeded jobs should be deleted or
 moved after N days (a retention job); 950k finished rows are dead weight for the claim query's
 partial index too.
 
 ## Ledger trial balance
 
-`SELECT code, type, sum(amount_cents) FROM ledger_entries JOIN ledger_accounts ... GROUP BY`
-is a parallel seq scan of 4.87M entries, 292 ms (as of a date, joining transactions: 638 ms).
-A covering index `(account_id) INCLUDE (amount_cents)` didn't help: the planner kept the seq
-scan (284 ms), and forcing the index-only scan was slower (428 ms). Summing every entry ever
-posted is inherently O(entries). The fix is stored balances: a `ledger_account_balances
-(account_id, balance_cents)` row updated in the same transaction as each posting (the ledger
-is append-only, so balances only ever add), or monthly closing snapshots with only the
-current month summed live. That's a schema change for the ledger track (open questions).
+Measured on the ledger track's query, `ledger.account_balances` from agent/ledger (92d0069),
+not on main yet. All time it sums `ledger_entries` per (account, currency) without touching
+`ledger_transactions`: a parallel seq scan of 4.87M entries, **429 ms** on PG 17. As of a date
+(`as_of` = 30 days ago) it joins `ledger_transactions` for `occurred_at`: **1,301 ms**. The
+proposed DDL doesn't touch it (418 / 1,254 ms after); on the first run a covering index
+`(account_id) INCLUDE (amount_cents)` didn't help either (the planner kept the seq scan, and
+forcing the index-only scan was slower). Summing every entry ever posted is inherently
+O(entries). The fix is stored balances: a `ledger_account_balances (account_id, currency,
+balance_cents)` row updated in the same transaction as each posting (the ledger is
+append-only, so balances only ever add), or monthly closing snapshots with only the current
+month summed live. That's a schema change for the ledger track (open questions).
 
 ## Proposed DDL (for the integrator: needs a migration)
 
@@ -338,25 +332,31 @@ ANALYZE orders, refunds, order_items, jobs;
 ```
 
 `order_items_order_product_idx` makes `order_items_order_idx` redundant as well (same leading
-column); drop it once the new one exists. In Alembic, `CREATE INDEX CONCURRENTLY` needs
-`op.get_context().autocommit_block()`, since it can't run inside a transaction. On this data
-`orders_paid_at_idx` took 2.0 s to build, `order_items_order_product_idx` 3.6 s and
-`jobs_dead_idx` 0.08 s; built concurrently, none blocks writes.
+column); drop it once the new one exists. Both redundancy claims were checked on PG 17: with
+old and new indexes present, the account-orders query (first page and the generic next-page
+plan) uses `orders_user_created_id_idx`, and its `item_count` subplan, top products and the
+order detail lines use `order_items_order_product_idx` as an index-only scan. In Alembic, `CREATE INDEX CONCURRENTLY` needs
+`op.get_context().autocommit_block()`, since it can't run inside a transaction. On this data (PG 17)
+`orders_paid_at_idx` took 1.3 s to build, `order_items_order_product_idx` 2.7 s,
+`orders_user_created_id_idx` 1.6 s and `jobs_dead_idx` 0.17 s; built concurrently, none blocks writes.
 
 ## Query changes for other tracks
 
 | Owner | Change | Effect at scale 2 |
 |---|---|---|
-| analytics | `active_subscriptions_by_day`: the deltas query above | 3,280 -> 43 ms (365 d) |
-| analytics | `funnel`: `visitor_id COLLATE "C"` in `scoped` | 7,063 -> 2,266 ms (365 d) |
-| analytics | (later) `daily_product_sales` rollup for top products | 760 ms -> a few ms (365 d) |
-| ops | admin order search: exact-number shortcut, capped customer count, index-driven query when selective | 645 -> 6 ms (rare), 0.7 ms kept (common) |
-| commerce | account orders: separate first-page / next-page statements + `orders_user_created_id_idx` | 5.6 -> 0.05 ms (page 200, generic plan) |
-| ledger | stored account balances (or monthly snapshots) for the trial balance | 292 ms -> O(accounts) |
+| analytics | `active_subscriptions_by_day`: the deltas query above | 3,162 -> 51 ms (365 d) |
+| analytics | `funnel`: `visitor_id COLLATE "C"` in `scoped` | 8,058 -> 2,567 ms (365 d), 1,180 -> 260 ms (30 d) |
+| analytics | (later) `daily_product_sales` rollup for top products | 1,042 ms -> a few ms (365 d) |
+| ops | admin order search: exact-number shortcut; recency walk when the capped customer probe says the term is dense | 54 -> 0.3 ms (whole number), 780 -> ~1-23 ms ("hopper") |
+| commerce | account orders: separate first-page / next-page statements + `orders_user_created_id_idx` | 10.3 -> 0.04 ms (page 200, generic plan) |
+| ledger | stored account balances (or monthly snapshots) for the trial balance | 429 / 1,301 ms -> O(accounts) |
 | platform (later) | a retention job for succeeded jobs | keeps `jobs` small |
 
 ## Not measured here
 
-The k6 scenarios in `loadtest/` (README there) weren't run as part of this: k6 isn't
-installed on this machine, and the admin search route doesn't exist on main yet. The plans
-above are per query; the k6 thresholds are the next check once the ops track merges.
+The k6 scenarios in `loadtest/` (README there) have not been run, so none of their p95
+thresholds has been checked against a baseline: k6 isn't installed on this machine, and the
+admin order search route (`admin_search.js`) isn't on main yet. The thresholds are a starting
+point taken from the per-query timings above, not measured end to end. That's the next check
+once the ops track merges: run all three against a scale-2 database on PG 17 and adjust the
+thresholds to the measured p95 plus headroom.
