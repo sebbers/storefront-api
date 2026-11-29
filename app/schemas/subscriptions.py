@@ -24,6 +24,18 @@ class PaymentMethodSummary(BaseModel):
     last4: str | None
 
 
+class PaymentActionOut(BaseModel):
+    """An off-session charge waiting for the customer (3D Secure). The frontend passes
+    `client_secret` to stripe.confirmCardPayment; the provider's webhook then completes the
+    payment, and the next read no longer shows it."""
+
+    type: Literal["requires_action"] = "requires_action"
+    client_secret: str
+    order_number: str
+    amount_cents: int
+    currency: str
+
+
 class SubscriptionOut(BaseModel):
     id: int
     product_id: int
@@ -50,6 +62,10 @@ class SubscriptionOut(BaseModel):
     next_charge_at: datetime | None = Field(description="Null when no charge is coming (ended or canceling)")
     next_charge_amount_cents: int | None = Field(description="Before tax")
     created_at: datetime
+    payment_action: PaymentActionOut | None = Field(
+        default=None,
+        description="Set when this period's renewal charge needs the customer to authenticate (3D Secure)",
+    )
 
 
 class AdminSubscriptionOut(SubscriptionOut):
