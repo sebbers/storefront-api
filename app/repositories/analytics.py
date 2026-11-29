@@ -282,6 +282,15 @@ def delete_experiment(session: Session, experiment_id: int) -> bool:
     return execute_count(session, text("DELETE FROM experiments WHERE id = :id"), {"id": experiment_id}) == 1
 
 
+def get_assignment(session: Session, *, experiment_id: int, visitor_id: str) -> str | None:
+    """The variant already recorded for this visitor, or None. A primary-key lookup."""
+    found = session.execute(
+        text("SELECT variant FROM experiment_assignments WHERE experiment_id = :eid AND visitor_id = :vid"),
+        {"eid": experiment_id, "vid": visitor_id},
+    ).scalar_one_or_none()
+    return None if found is None else str(found)
+
+
 def assign_once(
     session: Session, *, experiment_id: int, visitor_id: str, user_id: int | None, variant: str, at: datetime
 ) -> str:

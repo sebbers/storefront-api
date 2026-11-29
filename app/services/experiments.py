@@ -4,10 +4,12 @@ Counting happens in SQL (repositories.analytics.experiment_counts); the statisti
 here and in app.domain.experiments, in plain Python, so they can be unit tested against
 hand-computed numbers."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+import structlog
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -15,6 +17,8 @@ from app.domain import experiments as domain
 from app.errors import AppError, Conflict, NotFound
 from app.repositories import analytics as repo
 from app.repositories.analytics import ExperimentRow
+
+log = structlog.get_logger()
 
 CURRENCY = "USD"
 METHOD = (
@@ -199,24 +203,45 @@ class AssignmentResult:
     experiment_key: str
     variant: str
     recorded: bool
+    throttled: bool = False  # a new exposure was refused by the caller's budget (see assign)
 
 
 def assign(
-    session: Session, *, key: str, visitor_id: str, user_id: int | None, now: datetime, record: bool = True
+    session: Session,
+    *,
+    key: str,
+    visitor_id: str,
+    user_id: int | None,
+    now: datetime,
+    allow_new_exposure: Callable[[], bool] | None = None,
 ) -> AssignmentResult:
-    """The visitor's variant. Running: hash-assign and record the exposure once (only when
-    `record`; the API passes False for a visitor whose cookie it is only now setting). Draft or
-    stopped: everyone sees the control and nothing is stored, so a page can ask for an
-    assignment unconditionally before and after the experiment's run."""
+    """The visitor's variant. Draft or stopped: everyone sees the control and nothing is
+    stored, so a page can ask for an assignment unconditionally before and after the run.
+
+    Running: the variant is a hash of (key, visitor_id), and the FIRST request records the
+    exposure, whether or not the visitor's cookie existed before this request. Recording only
+    on a later request (the stage 1 rule) kept exactly the visitors who came back, and coming
+    back happens after seeing the treatment, so the arms were filtered by an outcome of the
+    treatment itself (post-treatment selection).
+
+    A visitor already recorded keeps their stored variant (no write, no budget used). A new
+    exposure first asks `allow_new_exposure` (the API's per-IP budget, which bounds how far a
+    client minting a fresh visitor id per request can inflate the table); when it says no,
+    the visitor still gets the hash variant but is not counted. The refusal doesn't depend on
+    the variant, so it drops visitors from every arm alike."""
     experiment = repo.get_experiment_by_key(session, key)
     if experiment is None:
         raise NotFound("experiment")
     variants = domain.parse_variants(experiment.variants)
     if experiment.status != "running":
         return AssignmentResult(experiment.key, variants[0].key, recorded=False)
+    existing = repo.get_assignment(session, experiment_id=experiment.id, visitor_id=visitor_id)
+    if existing is not None:
+        return AssignmentResult(experiment.key, existing, recorded=True)
     variant = domain.assign_variant(experiment.key, visitor_id, variants)
-    if not record:
-        return AssignmentResult(experiment.key, variant, recorded=False)
+    if allow_new_exposure is not None and not allow_new_exposure():
+        log.warning("experiments.exposure_throttled", experiment=experiment.key)
+        return AssignmentResult(experiment.key, variant, recorded=False, throttled=True)
     stored = repo.assign_once(
         session, experiment_id=experiment.id, visitor_id=visitor_id, user_id=user_id, variant=variant, at=now
     )

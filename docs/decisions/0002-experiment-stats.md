@@ -7,20 +7,77 @@ control (the first variant) by a two-sided two-proportion z-test on conversion r
 
 ## What is measured
 
-- **Visitor:** one row in `experiment_assignments`, written the first time a visitor asks for
-  their variant while the experiment runs. Assignment is `SHA-256(key:visitor_id) mod
+- **Visitor:** one row in `experiment_assignments`, written on the visitor's FIRST request
+  for their variant while the experiment runs. Assignment is `SHA-256(key:visitor_id) mod
   sum(weights)` walked over the cumulative weights, so it is stable without the row; the row
-  records exposure. A request that arrives without the `sf_vid` cookie gets its variant and a
-  new cookie but records nothing; the next request with the cookie records it. Clients that
-  never keep cookies (crawlers, prefetchers, scripts) therefore never become visitors, at the
-  cost of also missing a real visitor who sees the page once and never returns, which happens
-  equally in every arm. The endpoint is rate limited per IP (300/min).
+  records exposure. A visitor already recorded keeps the stored variant.
+- **Who sets the visitor id:** the frontend. Its Next.js middleware sets the `sf_vid` cookie
+  before any API call (format and attributes in `app/api/events.py`) and adds it to the
+  request it forwards. The API mints one only as a fallback: it sets it on the response,
+  logs `analytics.visitor_cookie_missing` and answers `visitor_minted: true`. See
+  "Exposure changes (stage 2)" below for why.
 - **Conversion:** the visitor has an `order_paid` event at or after `assigned_at` and before
   `stopped_at`, matched by visitor id or by the user the visitor was linked to on login.
   Each order is credited to a single exposure (see Identity below), and a visitor converts
   at most once, however many orders they place.
 - **Revenue per visitor:** the sum of those orders' `total_cents` over all visitors in the
   variant (non-buyers count as zero), in whole cents, rounded half-up with integer arithmetic.
+
+## Exposure changes (stage 2)
+
+Stage 1 recorded nothing on a request without the `sf_vid` cookie and counted the visitor on
+their next request. Two problems came out of the review:
+
+1. **It biased the comparison.** Only visitors who made a second request were counted, and
+   making a second request happens after seeing the variant: a pricing layout that sends
+   more people away after one look would also lose those people from its denominator. That
+   is selection on a post-treatment outcome; the arms stop being comparable random samples,
+   and the bias can go either way. Exposure is now recorded on the first request.
+2. **The first page view raced itself.** A cookieless first load fires `/events` and
+   `/experiments/{key}/assignment` in parallel; each minted a different id, and the browser
+   kept whichever `Set-Cookie` arrived last. The exposure could then belong to an id the
+   browser no longer had, and the next assignment call (under the other id) could hash to a
+   different variant than the one already shown. The fix is the middleware contract above: the
+   id exists before any API call, so every call of the visit carries the same one. A minted id
+   now means a crawler, a script, or a frontend regression, which is why it is logged and
+   flagged rather than silently accepted.
+
+What this costs: clients that never keep cookies (crawlers, prefetchers, scripts) now add an
+exposure per request, each a non-converting visitor. They land in every arm in proportion to
+the weights (assignment is a hash of an id they don't choose meaningfully), so they dilute
+both rates and shrink the observed difference toward zero, but do not favour an arm. The
+per-IP exposure budget (next) bounds how much of this one source can add.
+
+### Spoofing and the exposure budget
+
+A client can send a fresh, well-formed `sf_vid` on every request, and each one is a new
+visitor. Two per-IP limits apply to the assignment endpoint (`app/api/experiments.py`):
+
+- 300 calls a minute (429 after), as before;
+- per experiment, 30 **new** exposures per IP per 10 minutes. Past that the call still returns
+  the visitor's own hash variant, with `recorded: false`, and nothing is written. Visitors
+  already recorded, and experiments that are not running, spend nothing. Refusing a new
+  exposure does not depend on the variant, so it removes visitors from every arm alike.
+
+Residual risk, accepted for now:
+
+- **Many IPs.** The limits are per IP, so a botnet, rotating proxies or a large IPv6 range can
+  still add up to 30 visitors per address per 10 minutes. Those visitors don't convert (an
+  `order_paid` needs a real paid order), so the effect is dilution, not a fake winner:
+  significance gets harder to reach, and conversion rates read low. Watch for a sudden jump in
+  visitors without a matching jump in `page_view` events.
+- **Shared IPs.** A large office or carrier NAT can exceed 30 genuinely new visitors in 10
+  minutes; the extra ones see their variant but aren't counted (equally in every arm).
+- **One process.** The counters live in the API process (`app/ratelimit.py`): with N
+  instances the effective budget is N times larger, and a restart resets it.
+- **Targeted inflation of one arm** would need choosing ids that hash into that arm. That is
+  possible (the hash is public), but such visitors still never convert, so it lowers that
+  arm's rate rather than raising it; buying real orders is the only way to push a variant
+  up, and that is not cheap.
+
+A stronger fix, if this ever matters: count only visitors that also have a `page_view` event
+before the assignment (pre-treatment evidence of a real browser), or sign the visitor id
+server-side in the middleware so the API can reject ids it never issued.
 
 ## The math
 
@@ -57,6 +114,17 @@ Checked against a textbook case (200/1000 vs 250/1000: z = 2.677, p = 0.0074, CI
   fragile under peeking, but it needs a prior and sampling or numerical integration. A
   reasonable next step.
 
+## Results endpoint after the exposure change
+
+Re-checked: `GET /admin/experiments/{id}/results` needed no change. It counts rows in
+`experiment_assignments`, and what changed is which visitors get a row (all of them, from
+their first request, up to the per-IP budget), not how a row is matched to conversions.
+`assigned_at` is now the moment of the first request, which is the moment the variant was
+first shown, so the conversion window (at or after `assigned_at`, before `stopped_at`) is
+the right one. Results gathered under the stage 1 rule are not comparable with results under
+the new rule: an experiment that ran across the deploy mixes both, and should be restarted as a
+new experiment rather than read as one.
+
 ## Limits (read these before trusting a "significant")
 
 - **Peeking.** The p-value is valid once, at a sample size fixed in advance. Checking the
@@ -82,7 +150,10 @@ Checked against a textbook case (200/1000 vs 250/1000: z = 2.677, p = 0.0074, CI
   independent samples, which the z-test assumes. What remains is real, but smaller: the
   person was still shown both variants, and the non-buying device stays in its arm as a
   non-converting visitor, so cross-device users pull both rates down and blur the difference.
-  Clearing cookies re-randomizes, with the same effect. Neither is corrected for.
+  Clearing cookies re-randomizes, with the same effect. Neither is corrected for. A
+  browser that drops the cookie between the first request and the next (blocked cookies,
+  or a client that broke the middleware contract) also leaves a non-converting exposure
+  behind, in whichever arm it hashed to.
 - **What counts as a conversion.** Only `checkout` orders write an `order_paid` event.
   Automatic renewals, invoices and 0-cent redemptions are not decisions made on the page under
   test, and counting a renewal as a conversion would add noise to both arms.

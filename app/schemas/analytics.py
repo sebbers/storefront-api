@@ -35,9 +35,17 @@ class EventBatchIn(BaseModel):
     events: list[EventIn] = Field(min_length=1, max_length=MAX_BATCH)
 
 
+_MINTED = (
+    "True when the request had no valid sf_vid cookie, so the API minted one and set it on this response. The"
+    " frontend middleware is supposed to set sf_vid before any API call; true from a browser means that contract"
+    " broke"
+)
+
+
 class EventsAccepted(BaseModel):
     accepted: int
     visitor_id: str
+    visitor_minted: bool = Field(description=_MINTED)
 
 
 # ---------- Experiments ----------
@@ -89,10 +97,12 @@ class Assignment(BaseModel):
     experiment_key: str
     variant: str
     recorded: bool = Field(
-        description="Whether this call counts as an exposure. False when the experiment isn't running (control is"
-        " shown) and on a first request without the sf_vid cookie (the cookie is set; the next call records)"
+        description="Whether this visitor is counted as exposed (recorded on their first request). False when the"
+        " experiment isn't running (control is shown) and when this IP's budget of new exposures is spent (the"
+        " variant is still the visitor's own)"
     )
     visitor_id: str
+    visitor_minted: bool = Field(description=_MINTED)
 
 
 class Comparison(BaseModel):

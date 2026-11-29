@@ -124,6 +124,41 @@ def test_assign_keeps_the_stored_variant(db: Session) -> None:
     assert service.assign(db, key="sticky", visitor_id=vid, user_id=None, now=NOW).variant == other
 
 
+def test_assign_refused_budget_returns_hash_variant_unrecorded(db: Session) -> None:
+    make_experiment(db, key="budget", variants=AB, status="running", started_at=NOW)
+    vid = "visitor-eeeeeeeeeeeeeeee"
+    result = service.assign(db, key="budget", visitor_id=vid, user_id=None, now=NOW, allow_new_exposure=lambda: False)
+    expected = assign_variant("budget", vid, [Variant("control", 50), Variant("treatment", 50)])
+    assert (result.variant, result.recorded, result.throttled) == (expected, False, True)
+    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 0
+
+
+def test_assign_asks_the_budget_only_for_new_exposures(db: Session) -> None:
+    make_experiment(db, key="budget", variants=AB, status="running", started_at=NOW)
+    make_experiment(db, key="idle_budget", variants=AB)
+    calls: list[str] = []
+
+    def allow() -> bool:
+        calls.append("asked")
+        return True
+
+    vid = "visitor-ffffffffffffffff"
+    for _ in range(3):
+        assert service.assign(
+            db, key="budget", visitor_id=vid, user_id=None, now=NOW, allow_new_exposure=allow
+        ).recorded
+    service.assign(db, key="idle_budget", visitor_id=vid, user_id=None, now=NOW, allow_new_exposure=allow)
+    assert calls == ["asked"]
+
+
+def test_assign_known_visitor_is_recorded_even_when_budget_is_spent(db: Session) -> None:
+    make_experiment(db, key="budget", variants=AB, status="running", started_at=NOW)
+    vid = "visitor-gggggggggggggggg"
+    first = service.assign(db, key="budget", visitor_id=vid, user_id=None, now=NOW)
+    again = service.assign(db, key="budget", visitor_id=vid, user_id=None, now=NOW, allow_new_exposure=lambda: False)
+    assert (again.variant, again.recorded, again.throttled) == (first.variant, True, False)
+
+
 @pytest.mark.parametrize("status", ["draft", "stopped"])
 def test_assign_not_running_returns_control_without_recording(db: Session, status: str) -> None:
     make_experiment(

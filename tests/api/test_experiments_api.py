@@ -8,8 +8,11 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+from structlog.testing import CapturingLogger
 
 from app import ratelimit
+from app.api import events as events_api
+from app.api.experiments import NEW_EXPOSURE_WINDOW_SECONDS, NEW_EXPOSURES_PER_IP
 from app.domain.experiments import Variant, assign_variant
 from tests.factories import login, make_user
 from tests.factories.analytics import make_assignment, make_event, make_experiment, mount_admin_routers
@@ -41,34 +44,147 @@ def test_assignment_running_records_and_is_stable(client: TestClient, db: Sessio
     first = client.get("/api/v1/experiments/pricing_page/assignment")
     assert first.status_code == 200
     expected = assign_variant("pricing_page", VID, [Variant("control", 50), Variant("treatment", 50)])
-    assert first.json() == {"experiment_key": "pricing_page", "variant": expected, "recorded": True, "visitor_id": VID}
+    assert first.json() == {
+        "experiment_key": "pricing_page",
+        "variant": expected,
+        "recorded": True,
+        "visitor_id": VID,
+        "visitor_minted": False,
+    }
     assert client.get("/api/v1/experiments/pricing_page/assignment").json()["variant"] == expected
     assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 1
 
 
-def test_assignment_without_cookie_sets_it_and_records_on_next_call(client: TestClient, db: Session) -> None:
-    """A cookieless request (a crawler, a prefetcher, a script) gets a variant and a new sf_vid
-    but no exposure row; the next request, carrying the cookie, records that same variant."""
+def test_assignment_records_exposure_on_the_first_request(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix for post-treatment selection: the very first request counts, cookie or not. A
+    request without sf_vid gets a minted id (set as a cookie, flagged, logged) and its exposure
+    is recorded under that id with the variant returned."""
     make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    logger = CapturingLogger()
+    monkeypatch.setattr(events_api, "log", logger)
     res = client.get("/api/v1/experiments/pricing_page/assignment")
-    vid = res.json()["visitor_id"]
+    body = res.json()
+    vid = body["visitor_id"]
     assert res.headers["set-cookie"].startswith(f"sf_vid={vid};")
-    assert res.json()["recorded"] is False
-    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 0
+    assert (body["recorded"], body["visitor_minted"]) == (True, True)
+    assert [(c.method_name, c.args[0]) for c in logger.calls] == [("warning", "analytics.visitor_cookie_missing")]
+    stored = db.execute(text("SELECT visitor_id, variant FROM experiment_assignments")).one()
+    assert tuple(stored) == (vid, body["variant"])
 
     again = client.get("/api/v1/experiments/pricing_page/assignment")  # TestClient kept the cookie
     assert "set-cookie" not in again.headers
-    assert (again.json()["variant"], again.json()["recorded"]) == (res.json()["variant"], True)
-    stored = db.execute(text("SELECT visitor_id, variant FROM experiment_assignments")).one()
-    assert tuple(stored) == (vid, res.json()["variant"])
+    assert (again.json()["variant"], again.json()["recorded"], again.json()["visitor_minted"]) == (
+        body["variant"],
+        True,
+        False,
+    )
+    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 1
 
 
-def test_assignment_cookieless_loop_writes_nothing(client: TestClient, db: Session) -> None:
+def test_visitor_who_never_returns_is_still_counted(client: TestClient, db: Session) -> None:
+    """The stage 1 rule dropped every one-request visitor; whether a visitor comes back is
+    affected by what they saw, so dropping them biased the arms. Each one now counts."""
     make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
-    for _ in range(20):
+    seen = []
+    for i in range(10):
+        client.cookies.set("sf_vid", f"one-shot-visitor-{i:08d}")
+        seen.append(client.get("/api/v1/experiments/pricing_page/assignment").json()["variant"])
+    rows = db.execute(text("SELECT variant FROM experiment_assignments ORDER BY visitor_id")).scalars().all()
+    assert sorted(rows) == sorted(seen) and len(rows) == 10
+
+
+def test_middleware_contract_one_visitor_across_events_and_assignment(client: TestClient, db: Session) -> None:
+    """With sf_vid set by the frontend middleware before the first call, /events and the
+    assignment (fired in parallel on the first page view) see the same visitor, and the
+    exposure recorded is the variant returned; neither response sets a cookie."""
+    make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    client.cookies.set("sf_vid", VID)
+    ev = client.post("/api/v1/events", json={"name": "page_view"})
+    asg = client.get("/api/v1/experiments/pricing_page/assignment")
+    assert "set-cookie" not in ev.headers and "set-cookie" not in asg.headers
+    assert ev.json()["visitor_id"] == asg.json()["visitor_id"] == VID
+    assert not ev.json()["visitor_minted"] and not asg.json()["visitor_minted"]
+    row = db.execute(text("SELECT visitor_id, variant FROM experiment_assignments")).one()
+    assert tuple(row) == (VID, asg.json()["variant"])
+    assert db.execute(text("SELECT visitor_id FROM events")).scalar_one() == VID
+
+
+def test_assignment_new_exposures_are_budgeted_per_ip(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spoofing: a client sending a fresh well-formed sf_vid on every request. After the IP's
+    budget of new exposures, the variant is still returned (the hash for that id) but nothing
+    is recorded; visitors already recorded keep working and spend nothing."""
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    client.cookies.set("sf_vid", VID)
+    assert client.get("/api/v1/experiments/pricing_page/assignment").json()["recorded"] is True
+
+    results = []
+    for i in range(NEW_EXPOSURES_PER_IP + 10):
+        vid = f"spoofed-visitor-{i:08d}"
+        client.cookies.set("sf_vid", vid)
+        res = client.get("/api/v1/experiments/pricing_page/assignment")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["variant"] == assign_variant(
+            "pricing_page", vid, [Variant("control", 50), Variant("treatment", 50)]
+        )
+        results.append(body["recorded"])
+    assert results == [True] * (NEW_EXPOSURES_PER_IP - 1) + [False] * 11
+    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == NEW_EXPOSURES_PER_IP
+
+    client.cookies.set("sf_vid", VID)  # an already-recorded visitor is unaffected
+    assert client.get("/api/v1/experiments/pricing_page/assignment").json()["recorded"] is True
+
+
+def test_cookieless_loop_is_bounded_by_the_exposure_budget(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    make_experiment(db, key="pricing_page", variants=AB, status="running", started_at=datetime.now(UTC))
+    for _ in range(NEW_EXPOSURES_PER_IP * 2):
         client.cookies.clear()
         assert client.get("/api/v1/experiments/pricing_page/assignment").status_code == 200
-    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == 0
+    assert db.execute(text("SELECT count(*) FROM experiment_assignments")).scalar_one() == NEW_EXPOSURES_PER_IP
+
+
+def test_exposure_budget_is_per_ip_per_experiment_and_per_window(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = SimpleNamespace(now=1_800_000_000.0)
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(ratelimit, "get_settings", lambda: SimpleNamespace(trust_proxy=True))
+    for key in ("pricing_page", "hero"):
+        make_experiment(db, key=key, variants=AB, status="running", started_at=datetime.now(UTC))
+    counter = iter(range(10_000))
+
+    def fresh(key: str, ip: str) -> bool:
+        client.cookies.set("sf_vid", f"budget-visitor-{next(counter):08d}")
+        res = client.get(f"/api/v1/experiments/{key}/assignment", headers={"Fly-Client-IP": ip})
+        return bool(res.json()["recorded"])
+
+    assert all(fresh("pricing_page", "198.51.100.1") for _ in range(NEW_EXPOSURES_PER_IP))
+    assert not fresh("pricing_page", "198.51.100.1")
+    assert fresh("pricing_page", "198.51.100.2")  # another IP has its own budget
+    assert fresh("hero", "198.51.100.1")  # another experiment has its own budget
+    clock.now += NEW_EXPOSURE_WINDOW_SECONDS  # next window
+    assert fresh("pricing_page", "198.51.100.1")
+
+
+def test_non_running_experiments_spend_no_budget(
+    client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    make_experiment(db, key="draft_one", variants=AB)
+    for i in range(NEW_EXPOSURES_PER_IP + 1):
+        client.cookies.set("sf_vid", f"draft-visitor-{i:08d}")
+        client.get("/api/v1/experiments/draft_one/assignment")
+    make_experiment(db, key="live_one", variants=AB, status="running", started_at=datetime.now(UTC))
+    client.cookies.set("sf_vid", "live-visitor-00000000")
+    assert client.get("/api/v1/experiments/live_one/assignment").json()["recorded"] is True
 
 
 def test_assignment_is_rate_limited(client: TestClient, db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
