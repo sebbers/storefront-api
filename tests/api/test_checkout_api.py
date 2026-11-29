@@ -162,6 +162,48 @@ def test_empty_cart(shop: TestClient, db: Session, buyer: int) -> None:
     assert post_checkout(shop).status_code == 201
 
 
+@pytest.mark.parametrize("amount", [1, 49])
+def test_total_below_card_minimum_is_refused_before_the_order(
+    shop: TestClient, db: Session, buyer: int, fake: SpyProvider, amount: int
+) -> None:
+    """Stripe can't charge 1-49 cents: refuse up front instead of converting the cart into an
+    order that can never get a PaymentIntent."""
+    add_to_cart(shop, make_product(db, amount_cents=amount)[1])
+    res = post_checkout(shop)
+    assert res.status_code == 400 and res.json()["error"]["code"] == "amount_below_minimum"
+    assert db.execute(text("SELECT count(*) FROM orders")).scalar_one() == 0
+    assert db.execute(text("SELECT status FROM carts WHERE user_id = :u"), {"u": buyer}).scalar_one() == "open"
+    assert fake.count("payment_intent") == 0
+    # The cart is intact and the key is free: add more and the same key goes through.
+    add_to_cart(shop, make_product(db, amount_cents=100)[1])
+    assert post_checkout(shop).status_code == 201
+
+
+def test_total_at_card_minimum_is_accepted(shop: TestClient, db: Session, buyer: int, fake: SpyProvider) -> None:
+    add_to_cart(shop, make_product(db, amount_cents=50)[1])
+    assert post_checkout(shop).status_code == 201 and fake.count("payment_intent") == 1
+
+
+def test_discount_down_to_a_few_cents_is_refused(
+    shop: TestClient, db: Session, buyer: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.domain.lines import DiscountResult
+    from app.services import discounts
+
+    discount_id = db.execute(
+        text("INSERT INTO discounts (code, kind, amount_off_cents) VALUES ('BIG', 'amount', 980) RETURNING id")
+    ).scalar_one()
+    monkeypatch.setattr(
+        discounts,
+        "evaluate_discount",
+        lambda session, *, code, user_id, lines, now: DiscountResult(discount_id, "BIG", [980] * len(lines)),
+    )
+    add_to_cart(shop, make_product(db, amount_cents=1000)[1])
+    db.execute(text("UPDATE carts SET discount_code = 'BIG' WHERE user_id = :u"), {"u": buyer})
+    res = post_checkout(shop)
+    assert res.status_code == 400 and res.json()["error"]["code"] == "amount_below_minimum"
+
+
 def test_unavailable_item_blocks_checkout(shop: TestClient, db: Session, buyer: int) -> None:
     _, price = make_product(db, name="Old Thing")
     add_to_cart(shop, price)

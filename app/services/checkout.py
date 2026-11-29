@@ -7,7 +7,8 @@ POST /checkout, in order:
 2. ONE transaction: lock the cart (FOR UPDATE), re-price it from active prices, re-validate
    the discount, quote tax, insert the pending order and its item snapshots (C9), mark the
    cart converted, checkpoint the order id on the idempotency key. COMMIT. A $0 order is
-   paid and fulfilled right here instead, with no payment intent.
+   paid and fulfilled right here instead, with no payment intent. A total the provider can't
+   charge (1 cent up to its minimum) is refused before anything is written.
 3. Outside any transaction: create the provider customer if the user has none (idempotency
    key "customer:<user_id>"), then the PaymentIntent (idempotency key "order:<order_id>:pi").
    Both keys are derived from our own rows, so any retry gets the same objects back (C2).
@@ -42,6 +43,23 @@ from app.services.cart import CartIdentity, find_cart, price_cart, to_priced_lin
 log = structlog.get_logger()
 
 ENDPOINT = "POST /checkout"
+
+# The smallest charge the card networks (and Stripe) accept, per currency, in minor units. An
+# order between 1 cent and this can never get a PaymentIntent, so it is refused before the cart
+# is converted rather than left pending with no way to pay it.
+MINIMUM_CHARGE_CENTS: dict[str, int] = {"USD": 50, "EUR": 50, "CAD": 50, "AUD": 50, "GBP": 30}
+DEFAULT_MINIMUM_CHARGE_CENTS = 50
+
+
+def check_chargeable(total_cents: int, currency: str) -> None:
+    """$0 is fine (paid without a payment); anything else must reach the provider's minimum."""
+    minimum = MINIMUM_CHARGE_CENTS.get(currency.upper(), DEFAULT_MINIMUM_CHARGE_CENTS)
+    if 0 < total_cents < minimum:
+        raise AppError(
+            "amount_below_minimum",
+            f"The order total must be $0 or at least {minimum} cents ({currency.upper()}) to be paid by card",
+            status=400,
+        )
 
 
 @dataclass(frozen=True)
@@ -133,6 +151,7 @@ def _create_order(session: Session, user: CurrentUser, *, record_id: int, addres
     if cart.status != "open":  # another checkout converted it while we waited for the lock
         raise AppError("cart_empty", "Your cart is empty")
     q = _quote_cart(session, cart, user_id=user.id, address=address, now=now)
+    check_chargeable(q.totals.total_cents, q.totals.currency)
 
     order = orders_repo.insert_order(
         session,
