@@ -1,6 +1,7 @@
 """Two deliveries of "order.paid" for the same order, in parallel transactions, record one
-order_paid event. events has no unique index on the order id, so this relies on the advisory
-lock in insert_order_paid_event."""
+order_paid event. No advisory lock any more: the INSERT ... ON CONFLICT on the unique partial
+index events_order_paid_once (migration 0009) makes the later deliveries wait for the first
+one's commit and then insert nothing, without raising a unique violation."""
 
 import threading
 import time

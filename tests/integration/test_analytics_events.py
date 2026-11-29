@@ -1,5 +1,6 @@
 """Tracking events in the database, and the login / order.paid subscribers."""
 
+import json
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
@@ -7,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app import events
 from app.handlers import analytics as handlers
+from app.repositories import analytics as repo
 from app.services import analytics
 from app.services import experiments as experiments_service
 from tests.factories import make_user
@@ -150,3 +152,85 @@ def test_order_paid_for_unpaid_order_records_nothing(db: Session) -> None:
 
 def test_order_paid_unknown_order_is_ignored(db: Session) -> None:
     assert not analytics.record_order_paid(db, order_id=999_999)
+
+
+# ---------- order_paid: unique index and events_user_idx (migration 0009) ----------
+
+
+def test_order_paid_insert_is_arbitrated_by_the_unique_index(db: Session) -> None:
+    """A second insert for the same order does nothing through ON CONFLICT on
+    events_order_paid_once, even when it carries a different visitor and stamp."""
+    uid = make_user(db)
+    order_id = make_paid_order(db, uid, total_cents=1000, paid_at=NOW)
+    args = {"user_id": uid, "order_id": order_id, "kind": "checkout", "total_cents": 1000}
+    assert repo.insert_order_paid_event(db, visitor_id=VID, paid_at=NOW, **args) is True
+    assert repo.insert_order_paid_event(db, visitor_id="other-visitor-0000000", paid_at=NOW, **args) is False
+    rows = db.execute(text("SELECT visitor_id FROM events WHERE name = 'order_paid'")).scalars().all()
+    assert rows == [VID]
+
+
+def test_order_paid_insert_takes_no_advisory_lock(db: Session) -> None:
+    uid = make_user(db)
+    order_id = make_paid_order(db, uid, total_cents=1000, paid_at=NOW)
+    repo.insert_order_paid_event(
+        db, visitor_id=VID, user_id=uid, order_id=order_id, kind="checkout", total_cents=1000, paid_at=NOW
+    )
+    held = db.execute(
+        text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()")
+    ).scalar_one()
+    assert held == 0
+
+
+def test_order_paid_for_two_orders_records_two_events(db: Session) -> None:
+    uid = make_user(db)
+    first = make_paid_order(db, uid, total_cents=1000, paid_at=NOW)
+    second = make_paid_order(db, uid, total_cents=2000, paid_at=NOW)
+    assert analytics.record_order_paid(db, order_id=first)
+    assert analytics.record_order_paid(db, order_id=second)
+    assert db.execute(text("SELECT count(*) FROM events WHERE name = 'order_paid'")).scalar_one() == 2
+
+
+def test_checkout_visitor_lookup_picks_newest_in_window_for_that_user(db: Session) -> None:
+    uid, other = make_user(db), make_user(db)
+    make_event(db, "older-checkout-000000", "checkout_started", at=NOW - timedelta(days=1), user_id=uid)
+    make_event(db, VID, "checkout_started", at=NOW - timedelta(minutes=3), user_id=uid)
+    make_event(db, "someone-else-00000000", "checkout_started", at=NOW - timedelta(minutes=1), user_id=other)
+    make_event(db, "after-payment-0000000", "checkout_started", at=NOW + timedelta(minutes=1), user_id=uid)
+    make_event(db, "page-view-later-00000", "page_view", at=NOW - timedelta(minutes=1), user_id=uid)
+    assert repo.checkout_visitor_for_user(db, user_id=uid, paid_at=NOW) == VID
+
+
+def test_checkout_visitor_lookup_uses_events_user_idx(db: Session) -> None:
+    """With many buyers' checkout_started rows in the week, the plan goes through the buyer's
+    own rows in events_user_idx rather than every checkout_started in events_name_time_idx."""
+    uid = make_user(db)
+    db.execute(
+        text(
+            """
+            INSERT INTO events (visitor_id, user_id, name, occurred_at)
+            SELECT 'bulk-visitor-' || lpad(g::text, 10, '0'), :uid, 'checkout_started',
+                   :now - make_interval(mins => g)
+              FROM generate_series(1, 5) g
+            """
+        ),
+        {"uid": uid, "now": NOW},
+    )
+    others = [make_user(db) for _ in range(20)]
+    db.execute(
+        text(
+            """
+            INSERT INTO events (visitor_id, user_id, name, occurred_at)
+            SELECT 'bulk-other-' || lpad(g::text, 10, '0'), (CAST(:others AS bigint[]))[1 + g % 20],
+                   'checkout_started', :now - make_interval(secs => g)
+              FROM generate_series(1, 5000) g
+            """
+        ),
+        {"others": others, "now": NOW},
+    )
+    db.execute(text("ANALYZE events"))
+    plan = db.execute(
+        text("EXPLAIN (FORMAT JSON) " + repo.CHECKOUT_VISITOR_SQL),
+        {"uid": uid, "since": NOW - repo.CHECKOUT_LOOKBACK, "paid_at": NOW},
+    ).scalar_one()
+    assert "events_user_idx" in json.dumps(plan)
+    assert repo.checkout_visitor_for_user(db, user_id=uid, paid_at=NOW) == "bulk-visitor-0000000001"
