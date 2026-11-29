@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi import Depends, Request
 
+from app.config import get_settings
 from app.errors import AppError
 
 _lock = threading.Lock()
@@ -18,8 +19,17 @@ _hits: dict[tuple[str, str, int], int] = defaultdict(int)
 
 
 def client_ip(request: Request) -> str:
-    forwarded = request.headers.get("fly-client-ip") or request.headers.get("x-forwarded-for", "")
-    return forwarded.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    """The client's IP. Proxy headers are client-controlled unless a proxy we trust sets them, so
+    they're used only with TRUST_PROXY=true: Fly-Client-IP if present, else the LAST
+    X-Forwarded-For entry (the one our proxy appended; earlier entries are the client's claims)."""
+    if get_settings().trust_proxy:
+        fly = request.headers.get("fly-client-ip", "").strip()
+        if fly:
+            return fly
+        forwarded = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+        if forwarded:
+            return forwarded[-1]
+    return request.client.host if request.client else "unknown"
 
 
 def rate_limit(name: str, limit: int, window_seconds: int) -> Any:

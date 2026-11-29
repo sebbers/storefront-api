@@ -1,5 +1,6 @@
 """Server-side sessions in Postgres. The cookie holds a random token; the table holds its hash."""
 
+import ipaddress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -25,6 +26,16 @@ class CurrentUser:
     @property
     def is_admin(self) -> bool:
         return self.role == "admin"
+
+
+def valid_ip(ip: str | None) -> str | None:
+    """Sessions store the IP as inet; anything that isn't an IP address is stored as NULL."""
+    if not ip:
+        return None
+    try:
+        return str(ipaddress.ip_address(ip))
+    except ValueError:
+        return None
 
 
 def create_session(
@@ -66,6 +77,11 @@ def load_user(session: Session, token: str, *, now: datetime) -> CurrentUser | N
     ).one_or_none()
     if row is None:
         return None
+    # Track activity for the sessions list, at most once a minute per session.
+    session.execute(
+        text("UPDATE sessions SET last_seen_at = :now WHERE id = :id AND last_seen_at < :stale"),
+        {"id": row.session_id, "now": now, "stale": now - timedelta(minutes=1)},
+    )
     return CurrentUser(row.id, str(row.email), row.name, row.role, row.verified, row.session_id)
 
 

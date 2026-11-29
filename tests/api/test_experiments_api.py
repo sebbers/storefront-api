@@ -204,8 +204,9 @@ def test_admin_results(admin: TestClient, db: Session) -> None:
     for i in range(10):
         make_assignment(db, exp, f"c{i}", "control", at=now - timedelta(hours=5))
         make_assignment(db, exp, f"t{i}", "treatment", at=now - timedelta(hours=5))
-    for v, cents in (("c0", 1000), ("t0", 1000), ("t1", 2000), ("t2", 3000)):
-        make_event(db, v, "order_paid", at=now - timedelta(hours=1), properties={"order_id": 1, "total_cents": cents})
+    for order_id, (v, cents) in enumerate((("c0", 1000), ("t0", 1000), ("t1", 2000), ("t2", 3000)), start=1):
+        props = {"order_id": order_id, "total_cents": cents}
+        make_event(db, v, "order_paid", at=now - timedelta(hours=1), properties=props)
     res = admin.get(f"/api/v1/admin/experiments/{exp}/results")
     assert res.status_code == 200
     body = res.json()

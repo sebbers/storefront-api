@@ -1,5 +1,6 @@
 """Experiment service against Postgres: lifecycle, audit, assignment and results counts."""
 
+import itertools
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -144,8 +145,11 @@ def test_assign_unknown_experiment(db: Session) -> None:
         service.assign(db, key="nope", visitor_id="visitor-dddddddddddddddd", user_id=None, now=NOW)
 
 
+_order_ids = itertools.count(1)
+
+
 def _paid(db: Session, visitor: str, cents: int, at: datetime, user_id: int | None = None) -> None:
-    props: dict[str, Any] = {"order_id": cents, "total_cents": cents}
+    props: dict[str, Any] = {"order_id": next(_order_ids), "total_cents": cents}
     make_event(db, visitor, "order_paid", at=at, user_id=user_id, properties=props)
 
 

@@ -129,12 +129,11 @@ def insert_order_paid_event(
 ) -> bool:
     """Record order_paid once per order. Returns whether a row was inserted.
 
-    There is no unique index to lean on (events has none on order_id), so two deliveries of
-    "order.paid" racing in separate transactions could both pass a NOT EXISTS check. A
-    transaction-scoped advisory lock keyed on the order serializes them: the second waits for
-    the first to commit, and its INSERT (a fresh READ COMMITTED snapshot) then sees the row.
-    The duplicate check matches on (name, occurred_at = paid_at), which events_name_time_idx
-    answers directly, instead of scanning every order_paid event."""
+    Two deliveries of "order.paid" racing in separate transactions could both pass a NOT EXISTS
+    check, so a transaction-scoped advisory lock keyed on the order serializes them: the second
+    waits for the first to commit, and its INSERT (a fresh READ COMMITTED snapshot) then sees
+    the row. The unique partial index events_order_paid_once (migration 0009) answers the
+    lookup and is the backstop."""
     session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended('analytics.order_paid:' || CAST(:oid AS text), 0))"),
         {"oid": order_id},
@@ -147,7 +146,6 @@ def insert_order_paid_event(
              WHERE NOT EXISTS (
                 SELECT 1 FROM events
                  WHERE name = 'order_paid'
-                   AND occurred_at = :at
                    AND properties->>'order_id' = :oid_text
              )
             RETURNING id

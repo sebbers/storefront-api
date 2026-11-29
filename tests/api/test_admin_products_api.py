@@ -1,7 +1,6 @@
 """Admin product editor endpoints through the HTTP layer."""
 
 import warnings
-from pathlib import Path
 
 import pytest
 from fastapi import APIRouter, FastAPI
@@ -10,7 +9,6 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.api.admin.products import router as admin_products_router
-from app.api.catalog import discovery_finds_admin_package
 from app.main import create_app
 from app.plugins import import_submodules
 from tests.factories import login, make_user
@@ -119,21 +117,10 @@ def test_double_mount_detector_catches_a_double_mount() -> None:
     assert any("listAdminProducts" in w for w in _duplicate_operation_warnings(app))
 
 
-@pytest.mark.parametrize(("with_init", "expected"), [(False, False), (True, True)])
-def test_admin_fallback_follows_what_discovery_sees(tmp_path: Path, with_init: bool, expected: bool) -> None:
-    (tmp_path / "admin").mkdir()
-    (tmp_path / "admin" / "products.py").write_text("router = None\n")
-    if with_init:
-        # The foundation adding app/api/admin/__init__.py: discovery mounts it, the fallback stays off.
-        (tmp_path / "admin" / "__init__.py").write_text("")
-    assert discovery_finds_admin_package([str(tmp_path)]) is expected
-
-
-def test_admin_fallback_matches_the_real_package() -> None:
-    import app.api as api_pkg
-
+def test_admin_routes_are_discovered_in_the_real_app() -> None:
     discovered = {m.__name__ for m in import_submodules("app.api")}
-    assert discovery_finds_admin_package(api_pkg.__path__) == ("app.api.admin.products" in discovered)
+    assert "app.api.admin.products" in discovered
+    assert "/api/v1/admin/products" in create_app().openapi()["paths"]
 
 
 # ---------------------------------------------------------------- products

@@ -122,11 +122,6 @@ def test_openapi_operation_ids(client: TestClient) -> None:
     assert (get["operationId"], get["tags"]) == ("getExperimentAssignment", ["experiments"])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="app/ratelimit.py (foundation) keys on the first X-Forwarded-For entry, which the client controls, "
-    "so a new spoofed value per request gets a fresh bucket. Remove this marker once client_ip is fixed.",
-)
 def test_events_rate_limit_cannot_be_dodged_with_spoofed_forwarded_for(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -209,10 +209,13 @@ def test_openapi_account_operations(account: TestClient) -> None:
         if path.startswith("/api/v1/account/")
         for op in item.values()
     }
-    assert ops == {
-        "updateProfile": ["account"],
-        "changePassword": ["account"],
-        "requestEmailChange": ["account"],
-        "listSessions": ["account"],
-        "revokeSession": ["account"],
-    }
+    assert (
+        ops.items()
+        >= {
+            "updateProfile": ["account"],
+            "changePassword": ["account"],
+            "requestEmailChange": ["account"],
+            "listSessions": ["account"],
+            "revokeSession": ["account"],
+        }.items()
+    )

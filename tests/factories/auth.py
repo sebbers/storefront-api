@@ -13,7 +13,6 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import ratelimit
-from app.api.account import profile
 from app.clock import FrozenClock, get_clock
 from app.services.oauth import GitHubUser, OAuthError
 
@@ -63,12 +62,7 @@ def app(client: TestClient) -> FastAPI:
 
 
 def mount_account_routes(client: TestClient) -> None:
-    """app/api/account/ has no __init__.py on main yet, so route discovery skips it. Mount the
-    router by hand until it does (and not twice once it does)."""
-    application = app(client)
-    paths = {getattr(r, "path", None) for r in application.routes}
-    if "/api/v1/account/profile" not in paths:
-        application.include_router(profile.router, prefix="/api/v1")
+    """Kept for older tests: router discovery mounts app/api/account/ now."""
 
 
 def register(

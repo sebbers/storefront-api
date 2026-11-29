@@ -6,7 +6,6 @@ import json
 from datetime import datetime, timedelta
 from typing import Any
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -15,20 +14,7 @@ from tests.factories import make_product
 
 
 def mount_admin_routers(client: TestClient) -> None:
-    """Mount the admin analytics routers if discovery didn't.
-
-    Router discovery (pkgutil.walk_packages) only descends into regular packages, and
-    app/api/admin/ has no __init__.py on main yet (it's outside this track's paths). Once it
-    exists the probe below finds the routes already mounted and this does nothing."""
-    probe = client.get("/api/v1/admin/metrics")
-    if probe.status_code != 404:
-        return
-    from app.api.admin import experiments, metrics
-
-    app: FastAPI = client.app  # type: ignore[assignment]
-    app.include_router(experiments.router, prefix="/api/v1")
-    app.include_router(metrics.router, prefix="/api/v1")
-    app.openapi_schema = None
+    """Kept for older tests: router discovery mounts app/api/admin/ now."""
 
 
 def make_experiment(

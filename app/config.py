@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     metrics_enabled: bool = True
 
     # Security knobs.
+    # Only behind a proxy you control (Fly, Railway, Caddy) may client IPs come from headers.
+    trust_proxy: bool = False
     session_cookie_secure: bool = False  # True in prod (HTTPS only)
     login_max_failures: int = 5
     login_lockout_minutes: int = 15

@@ -39,13 +39,7 @@ def provider_override(client: TestClient, fake: FakeProvider) -> Iterator[TestCl
 
 
 def mount_account_orders(client: TestClient) -> None:
-    """app/api/account/ has no __init__.py on main, so router discovery skips it; mount the
-    account orders router by hand until the foundation adds the package file."""
-    from app.api.account.orders import router
-
-    paths = {getattr(r, "path", "") for r in client.app.routes}  # type: ignore[attr-defined]
-    if "/api/v1/account/orders" not in paths:
-        client.app.include_router(router, prefix="/api/v1")  # type: ignore[attr-defined]
+    """Kept for older tests: router discovery mounts app/api/account/ now."""
 
 
 def new_key() -> str:

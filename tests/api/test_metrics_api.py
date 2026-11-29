@@ -84,11 +84,6 @@ def test_metrics_openapi(admin: TestClient) -> None:
     assert {p["name"] for p in op["parameters"]} == {"from", "to"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="app/api/admin/__init__.py is missing (foundation path), so router discovery skips app/api/admin/ "
-    "and the running app has no admin experiments or metrics routes. Remove this marker once the file exists.",
-)
 def test_admin_analytics_routes_are_mounted_in_the_real_app() -> None:
     """Against a fresh create_app(), without mount_admin_routers: what production serves."""
     paths = create_app().openapi()["paths"]
