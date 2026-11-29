@@ -31,15 +31,19 @@ once on `/usage/events/batch`.
 - **Batches** are per-event: each event is created, a duplicate, or rejected with the error
   the single endpoint would give, and a bad event doesn't fail the good ones. That matches
   how metering clients work: they flush a buffer and drop or retry individual failures. One
-  INSERT for the whole batch keeps a 500-event flush to a handful of statements.
+  INSERT for the whole batch keeps a 500-event flush to a handful of statements. The brief
+  doesn't define batch failure semantics; this is our choice (the response is always `200`
+  with per-event results, and a malformed request body is still `422` as a whole). Because
+  every event is idempotent on its own key, a client can resend the whole batch safely.
 
 There is no request hash column on `usage_events`, so "same payload" is decided by comparing
 the stored columns. That is all an event has, so nothing is lost.
 
 ## Aggregation
 
-A meter aggregates its events for the period in one of three ways (in SQL: `sum`, `max` and
-`count(*)` per meter, then `domain.tiers.billable_quantity` picks one):
+A meter aggregates its events in one of three ways (in SQL: `sum`, `max` and `count(*)` per
+meter **and calendar month (UTC) of `occurred_at`**, then `domain.tiers.billable_quantity`
+picks one):
 
 | Aggregation | Billable quantity | Typical meter |
 |---|---|---|
@@ -63,8 +67,19 @@ non-negative integer. `unit_cents` is whole cents: sub-cent unit prices (e.g. $0
 call) would need a "per N units" field the schema doesn't have; price per thousand calls by
 choosing the unit instead ("1k calls").
 
-The invoice line stores the per-tier breakdown (`tier_detail`) next to the quantity and the
-amount, so an invoice explains itself even after the meter's tiers change.
+**Tiers price one month.** The free allowance and every boundary are per calendar month, and
+an invoice can hold events from more than one month (late events, carried-forward small
+totals, see below). So usage is grouped per (meter, month), each month is priced with the
+tiers on its own (`domain.tiers.price_usage`), and the meter's line is the sum of its months.
+Pricing all of an invoice's events as one quantity would give a carried-forward month's
+usage no free allowance of its own (overcharging), and would let a late event use the next
+month's free tier (undercharging).
+
+The invoice line stores the breakdown (`tier_detail`): one entry per month with that month's
+event count, sum and peak, what earlier invoices already billed for the month, the units
+added, the amount, and the per-tier units and amounts. An invoice explains itself even
+after the meter's tiers change, and the line's event count comes from it (no lookup of
+`usage_events` by `invoice_id`, which has no index).
 
 ## The invoice run
 
@@ -80,10 +95,16 @@ Per customer with unbilled events before the end of the period, **one transactio
    `SELECT ... FOR UPDATE`. A finalized invoice means this customer was already billed for
    the period: stop. A concurrent run blocks on the unique index until the first commits,
    then sees the finalized invoice and stops.
-2. Attach events: `UPDATE usage_events SET invoice_id = :invoice WHERE user_id = :user AND
-   invoice_id IS NULL AND occurred_at < :period_end`. `invoice_id IS NULL` is what makes an
-   event billable exactly once, whatever else is running.
-3. Aggregate per meter, price with the meter's tiers, insert `invoice_lines`.
+2. Attach events and aggregate them in one statement: `WITH claimed AS (UPDATE usage_events
+   SET invoice_id = :invoice WHERE user_id = :user AND invoice_id IS NULL AND occurred_at <
+   :period_end RETURNING ...) SELECT ... GROUP BY meter_id, month`. `invoice_id IS NULL` is
+   what makes an event billable exactly once, whatever else is running; the UPDATE finds its
+   rows through the partial index on unbilled events, and the aggregate reads only the rows
+   it claimed.
+3. Price each (meter, month) with the meter's tiers, after what earlier invoices already
+   billed for that month (read from their lines' `tier_detail`), insert `invoice_lines`.
+   A per-user advisory transaction lock keeps two periods' runs from pricing the same
+   customer at once.
 4. Subtotal 0: the invoice is `paid` with no order and no charge.
 5. Otherwise an order (`kind = 'invoice'`) with one item per line (`price_kind 'usage'`,
    quantity 1 at the line amount, the meter's product, a name like `Acme API: API calls
@@ -130,28 +151,68 @@ run**: step 2 attaches every unbilled event with `occurred_at` before the end of
 being run, not only events inside it. We never reopen a finalized invoice: it may already be
 paid, and amending a charged invoice means a second charge the customer didn't expect.
 
-Consequences, accepted:
-- For `sum` and `count` meters the total billed over time is exact; the late units just show
-  up a month later (the invoice's events keep their real `occurred_at`).
-- For `max` meters a late report is compared with the next month's peak rather than its own
-  month's. A gauge reported late is rare, and recomputing a closed month's peak would mean
-  billing a correction line, which we don't have.
-- `GET /account/usage` counts the same events the next invoice will (this month's plus unbilled
-  late ones), so the estimate matches the invoice.
+Late events are priced **in their own month, after what that month already billed**:
+`price(already billed + late) - price(already billed)` with the month's tiers, which under
+graduated tiers is exactly what the late units would have cost on time. Example
+(1,000 free, then 2c): October billed 5,000 calls; 3,000 more October calls arrive late and
+go on November's invoice with November's 500. October's free tier is used up, so the late
+3,000 cost 6,000c; November's 500 are free. Pricing 3,500 calls as one month would give
+5,000c. The invoice line shows both months separately.
+
+Consequences:
+- For `sum` and `count` meters the amount billed over time equals what one on-time invoice
+  per month would have billed; the late units just show up a month later (the events keep
+  their real `occurred_at`), priced as if they had arrived on time. (If the meter's tiers
+  changed in between, the late units use the tiers at run time, like all unbilled usage.)
+- For `max` meters a late report is compared with its own month's billed peak: below it, it
+  costs nothing; above it, it costs the extra units at that month's tier position. A late
+  report is never mistaken for the next month's peak.
+- `GET /account/usage` prices the same events the same way (this month's plus unbilled late or
+  carried-forward ones, month by month), so the estimate matches the invoice.
+- The "already billed" figure for a month comes from the earlier invoices' line breakdown,
+  so voiding an invoice (nothing does yet) would have to be accounted for there.
 
 ## Small amounts
 
 A total between 1 cent and the card minimum (50 cents) can't be charged. Rather than leave an
 uncollectable open invoice, the customer's transaction is rolled back: no invoice, the events
-stay unbilled and roll into the next month's run. A customer who stops using the product with
-30 cents of usage is never billed for it, which is cheaper than the card fee would have been.
+stay unbilled and roll into the next month's run, where each month is still priced with its
+own tiers (above). A customer who stops using the product with 30 cents of usage is never
+billed for it, which is cheaper than the card fee would have been.
+
+This deviates from the brief ("zero -> paid, otherwise create an order and charge"): charging
+1-49 cents would fail at the provider (`amount_too_small`) and leave an open invoice and a
+failure email for an amount nobody can collect. Open question for the product owner: keep
+carrying forward, or write such invoices off (`uncollectible`) at year end.
+
+## One customer's failure
+
+Each customer's invoice is built in its own transaction, and `run` catches any exception from
+one customer (an old billing address that no longer validates, a tax error, a meter's tiers
+that fail to price), rolls it back, logs it, counts it in `errors` and moves on; the same for
+an unexpected error while recording one charge. Nothing of the failed customer is billed or
+attached, so the next run retries them. The job raises at the end when `errors` is non-zero,
+so the queue retries it with backoff; that is safe because the run is idempotent.
 
 ## Known gaps (follow-ups)
 
-- No retry schedule for declined invoices (dunning). A declined invoice keeps its failed
-  payment and is not charged again by later runs; one with no saved card is retried by every
-  run, so adding a card and rerunning collects it. A "pay this invoice" endpoint or a retry on
-  card update belongs with the payment-methods work.
+- No retry schedule for declined invoices (dunning) and no "pay this invoice" endpoint. A
+  declined or `requires_action` (3-D Secure) invoice keeps its failed payment and is not
+  charged again by later runs; one with no saved card is charged again only if the period's
+  run runs again (an admin `POST /admin/invoices/run`; the scheduler's dedupe key enqueues each
+  month once). So the `invoice_payment_failed` email does not promise an automatic retry: it
+  says the invoice stays open and asks the customer to reply. The fix belongs with the
+  payment-methods work: a per-invoice retry job (dedupe `invoice-retry:<id>:<n>`) charging
+  with key `order:<id>:charge:<n>` when the default card changes, and a pay-invoice endpoint
+  that lets the customer authenticate.
+- `usage_events` has no index on `invoice_id`. The run never needs one (the claim aggregates
+  what it attaches, and the admin detail reads counts from `tier_detail`), but any future
+  query by invoice would scan the table. Proposed: `CREATE INDEX usage_events_invoice_idx ON
+  usage_events (invoice_id) WHERE invoice_id IS NOT NULL;`
+- A meter's product must not deliver license keys or a download (`422 product_not_meterable`
+  on meter create and product change), because paying the invoice fulfils the order's
+  products and fulfilment reads those columns from `products`. Editing the product later to
+  add a license key or download isn't prevented by the meters API.
 - Tiers and aggregation in effect **at run time** price all unbilled events. Changing a meter's
   price mid-month reprices the whole month. Versioned tiers would need a schema change.
 - `void` and `uncollectible` statuses exist in the schema but nothing sets them yet.
