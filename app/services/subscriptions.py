@@ -279,6 +279,58 @@ def apply_renewal_paid(session: Session, order_id: int) -> bool:
         before={"status": sub.status, "current_period_end": sub.current_period_end, "retry_count": sub.retry_count},
         after={"status": new_status, "current_period_end": new_end, "order_id": order.id},
     )
+    _renewal_receipt(session, sub, order, terms.product_name, period_end=new_end)
+    return True
+
+
+def _renewal_receipt(
+    session: Session, sub: Subscription, order: repo.OrderRef, product_name: str, *, period_end: datetime
+) -> None:
+    """The renewal receipt. It shares fulfilment's receipt dedupe key ("receipt:<order id>"),
+    so the customer gets exactly one receipt per renewal order whichever is enqueued first:
+    this runs inside mark_order_paid's "order.paid" emit, before its generic receipt."""
+    email, name = repo.user_contact(session, sub.user_id)
+    enqueue_email(
+        session,
+        to=email,
+        template="renewal_receipt",
+        context={
+            "name": name,
+            "product_name": product_name,
+            "order_number": order.number,
+            "amount_cents": order.total_cents,
+            "currency": order.currency,
+            "period_start": (order.period_start or sub.current_period_end).isoformat(),
+            "period_end": period_end.isoformat(),
+            "url": _url(),
+        },
+        dedupe_key=f"receipt:{order.id}",
+    )
+
+
+def flag_second_payment(session: Session, *, payment_id: int, order_id: int) -> bool:
+    """The payment.succeeded subscriber, for renewal orders: a payment that succeeds for an
+    order that is already paid is a second charge for the same period (an old intent the
+    customer authenticated or the bank settled after a retry paid, or a crashed attempt on a
+    card the customer since replaced). mark_order_paid ignores it, so audit it for a person
+    to refund. The caller holds the order lock. Returns True if it flagged."""
+    order = repo.order_ref(session, order_id)
+    if order is None or order.kind != "renewal" or order.status not in ("paid", "partially_refunded", "refunded"):
+        return False
+    if not repo.other_succeeded_payment(session, order_id=order_id, payment_id=payment_id):
+        return False  # this same payment is what paid the order
+    audit.record(
+        session,
+        action="payment.needs_review",
+        entity_type="payment",
+        entity_id=payment_id,
+        after={
+            "reason": "second_payment_for_paid_order",
+            "order_id": order_id,
+            "subscription_id": order.subscription_id,
+        },
+    )
+    log.error("renewal.second_payment", payment_id=payment_id, order_id=order_id)
     return True
 
 
@@ -290,12 +342,20 @@ class Scheduled:
     renewals: int
     retries: int
     trial_notices: int
+    settlements: int = 0
+
+
+def retry_dedupe_key(subscription_id: int, period_end: datetime, retry_count: int) -> str:
+    """Once per retry of one dunning episode. The period is in the key because retry_count
+    starts again at 0 after a recovery, and the jobs dedupe index is permanent: without it the
+    next period's dunning would reuse (and be blocked by) the last period's keys."""
+    return f"retry:{subscription_id}:{period_end.isoformat()}:{retry_count}"
 
 
 def schedule(session: Session, *, now: datetime) -> Scheduled:
     """The renewal_scheduler periodic job. Every enqueue is deduped, so running it twice (or
     on two workers) enqueues each renewal, retry and notice once."""
-    renewals = retries = notices = 0
+    renewals = retries = notices = settlements = 0
     for due in repo.due_for_renewal(session, now=now, limit=SCHEDULER_BATCH):
         end_iso = due.current_period_end.isoformat()
         if enqueue(
@@ -311,16 +371,32 @@ def schedule(session: Session, *, now: datetime) -> Scheduled:
             session,
             RENEW_JOB,
             {"subscription_id": due.id, "retry_count": due.retry_count},
-            dedupe_key=f"retry:{due.id}:{due.retry_count}",
+            dedupe_key=retry_dedupe_key(due.id, due.current_period_end, due.retry_count),
             run_at=now,
         ):
             retries += 1
+    for failed in repo.failed_processing_charges(session, now=now, limit=SCHEDULER_BATCH):
+        # A charge that came back `processing` and later failed by webhook: start dunning.
+        if enqueue(
+            session,
+            RENEW_JOB,
+            {"subscription_id": failed.subscription_id, "failed_payment_id": failed.payment_id},
+            dedupe_key=f"settle:{failed.subscription_id}:{failed.payment_id}",
+            run_at=now,
+        ):
+            settlements += 1
     for due in repo.trials_ending(session, now=now, until=now + TRIAL_ENDING_NOTICE, limit=SCHEDULER_BATCH):
         if _trial_ending_email(session, due.id, due.current_period_end):
             notices += 1
-    if renewals or retries or notices:
-        log.info("renewal_scheduler.enqueued", renewals=renewals, retries=retries, trial_notices=notices)
-    return Scheduled(renewals, retries, notices)
+    if renewals or retries or notices or settlements:
+        log.info(
+            "renewal_scheduler.enqueued",
+            renewals=renewals,
+            retries=retries,
+            trial_notices=notices,
+            settlements=settlements,
+        )
+    return Scheduled(renewals, retries, notices, settlements)
 
 
 def _trial_ending_email(session: Session, subscription_id: int, trial_ends_at: datetime) -> bool:
@@ -472,7 +548,12 @@ def change_payment_method(
             after={"payment_method_id": pm.id},
         )
     if sub.status == "past_due":
-        enqueue_retry(session, sub, dedupe_key=f"card_retry:{sub.id}:{sub.retry_count}:{pm.id}", now=now)
+        enqueue_retry(
+            session,
+            sub,
+            dedupe_key=f"card_retry:{sub.id}:{sub.current_period_end.isoformat()}:{sub.retry_count}:{pm.id}",
+            now=now,
+        )
         log.info("subscription.retry_after_card_change", subscription_id=sub.id, retry_count=sub.retry_count)
     session.commit()
     return _view(session, subscription_id)

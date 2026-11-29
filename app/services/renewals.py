@@ -10,16 +10,23 @@ holds row locks:
    orders_one_renewal_per_period makes it once per period), priced from the subscription's
    price x quantity, its remaining discount periods and current tax, with item snapshots.
    COMMIT.
-2. No transaction: charge off-session with an idempotency key derived from the order and the
-   attempt ("order:<id>:charge" for the first attempt, "order:<id>:charge:<n>" for dunning
-   retry n). A worker that dies after charging and before recording reruns this step with the
-   same key and gets the same charge back, never a second one (C7).
+2. No transaction: charge off-session with an idempotency key derived from the order, the
+   attempt and the card ("order:<id>:charge" for the first attempt,
+   "order:<id>:charge:<n>:<provider pm id>" for dunning retry n). A worker that dies after
+   charging and before recording reruns this step with the same key and gets the same charge
+   back, never a second one (C7). The card is in the retry key because the provider rejects a
+   key replayed with different parameters: a customer who switches cards mid-retry must get a
+   fresh attempt, not an idempotency error on every rerun. While a charge for the period is
+   still `processing`, no new attempt is made.
 3. ONE transaction: lock payment, order, subscription (the webhook path's lock order, so the
    two can't deadlock), re-check, and record the outcome. Success: payments row, emit
    "payment.succeeded", fulfilment.mark_order_paid (which emits "order.paid": the subscriber
    extends the period from the anchor, idempotently per order). Failure: payments row failed,
    order failed, subscription past_due with the next retry 1, 3, 5 days after the first
    failure and a dunning email each time; after the last retry the subscription is canceled.
+   Processing: the attempt is noted ("payment_processing:<payment id>:<attempt>"); if the
+   provider later fails it by webhook, the scheduler finds it and `settle_failed_charge`
+   records the failure as if it had come back synchronously (dunning starts).
 
 Two workers renewing the same subscription (C6) serialise on the row lock in step 1, share
 the period's single order, charge with the same idempotency key, and the second one's step 3
@@ -69,9 +76,20 @@ Outcome = Literal[
 Mode = Literal["renew", "retry"]
 
 
-def charge_key(order_id: int, attempt: int) -> str:
-    """Attempt 0 is the renewal itself; attempt n is dunning retry n of the same order."""
-    return f"order:{order_id}:charge" if attempt == 0 else f"order:{order_id}:charge:{attempt}"
+def charge_key(order_id: int, attempt: int, provider_payment_method_id: str) -> str:
+    """Attempt 0 is the renewal itself; attempt n is dunning retry n of the same order, on a
+    given card (a retry on another card is another request, so another key)."""
+    if attempt == 0:
+        return f"order:{order_id}:charge"
+    return f"order:{order_id}:charge:{attempt}:{provider_payment_method_id}"
+
+
+def processing_reason(payment_id: int, attempt: int) -> str:
+    return f"payment_processing:{payment_id}:{attempt}"
+
+
+def settled_reason(payment_id: int) -> str:
+    return f"processing_settled:{payment_id}"
 
 
 def _mode(sub: Subscription, *, now: datetime, period_end: datetime | None, retry_count: int | None) -> Mode | None:
@@ -107,7 +125,7 @@ def renew_subscription(
     """Renew (or retry) one subscription. `period_end` / `retry_count` come from the job
     payload and pin it to the period or retry it was enqueued for."""
     # --- step 1: lock, re-check, order ------------------------------------------------------
-    sub = repo.lock(session, subscription_id)
+    sub = _lock_with_order(session, subscription_id)
     if sub is None:
         session.commit()
         return "missing"
@@ -117,21 +135,29 @@ def renew_subscription(
         log.info("renewal.not_due", subscription_id=sub.id, status=sub.status)
         return "not_due"
     order = repo.renewal_order(session, sub.id, sub.current_period_end)
+    if order is not None and order_state.is_paid(order.status):  # type: ignore[arg-type]
+        # Paid (by a webhook: 3DS completed, or a processing charge settled) but not applied
+        # yet: apply it now, even if a cancel was requested meanwhile (the period is paid for;
+        # the cancel then ends the subscription at the end of that period).
+        subs.apply_renewal_paid(session, order.id)
+        session.commit()
+        return "renewed"
     if sub.cancel_at_period_end:
         _cancel_at_period_end(session, sub, order, now=now)
         session.commit()
         return "canceled"
     if order is None:
         order = _create_order(session, sub, now=now)
-    if order.status in ("paid", "partially_refunded", "refunded"):
-        # Paid (by a webhook) but not applied yet: apply it now.
-        subs.apply_renewal_paid(session, order.id)
-        session.commit()
-        return "renewed"
     if order.status == "canceled":
         session.commit()
         log.error("renewal.order_canceled", subscription_id=sub.id, order_id=order.id)
         return "stale"
+    if any(p.status == "processing" for p in payments_repo.for_order(session, order.id)):
+        # A charge for this period is still settling: never start a second one. Its webhook
+        # pays the order, or fails it and the scheduler starts dunning (settle_failed_charge).
+        session.commit()
+        log.info("renewal.charge_still_processing", subscription_id=sub.id, order_id=order.id)
+        return "processing"
     attempt = _attempt(sub, mode)
     if order.total_cents == 0:
         locked = orders_repo.lock(session, order.id)
@@ -158,7 +184,7 @@ def renew_subscription(
         currency=order.currency,
         customer_id=customer_id,
         payment_method_id=pm.provider_payment_method_id,
-        idempotency_key=charge_key(order.id, attempt),
+        idempotency_key=charge_key(order.id, attempt, pm.provider_payment_method_id),
         metadata={"order_id": str(order.id), "order_number": order.number, "subscription_id": str(sub.id)},
     )
     log.info("renewal.charged", subscription_id=sub.id, order_id=order.id, attempt=attempt, status=result.status)
@@ -167,6 +193,26 @@ def renew_subscription(
     outcome = record_charge(session, provider.name, sub.id, order.id, attempt=attempt, result=result, now=now)
     session.commit()
     return outcome
+
+
+def _lock_with_order(session: Session, subscription_id: int) -> Subscription | None:
+    """Lock the subscription, and before it the period's renewal order if there is one: the
+    webhook path locks payment, then order, then (through order.paid) the subscription, so
+    taking them in the same order here means the two can't deadlock, and the order's status
+    can't change under us (a webhook paying it while we cancel it)."""
+    peek = repo.get(session, subscription_id)
+    if peek is None:
+        return None
+    existing = repo.renewal_order(session, peek.id, peek.current_period_end)
+    if existing is not None:
+        orders_repo.lock(session, existing.id)
+    sub = repo.lock(session, subscription_id)
+    if sub is not None and sub.current_period_end != peek.current_period_end:
+        # The period moved between the peek and the lock: lock the current period's order too.
+        current = repo.renewal_order(session, sub.id, sub.current_period_end)
+        if current is not None:
+            orders_repo.lock(session, current.id)
+    return sub
 
 
 def _payment_method(session: Session, sub: Subscription) -> PaymentMethod | None:
@@ -245,6 +291,9 @@ def _create_order(session: Session, sub: Subscription, *, now: datetime) -> Orde
 
 
 def _cancel_at_period_end(session: Session, sub: Subscription, order: OrderRef | None, *, now: datetime) -> None:
+    """End a subscription set to cancel. The caller holds the order's lock (taken before the
+    subscription's) and has re-read it, so `order.status` is current: a pending order is
+    canceled; a paid one never reaches here (the caller applies it instead)."""
     # An active or trialing subscription ended at its period end; a past-due one ends now.
     ended_at = sub.current_period_end if sub.status in ("active", "trialing") else now
     subs.end_now(
@@ -309,6 +358,13 @@ def record_charge(
     assert order is not None
     sub = repo.lock(session, subscription_id)
     assert sub is not None
+    paid_by_another = any(
+        p.status == "succeeded" and p.id != payment.id for p in payments_repo.for_order(session, order_id)
+    )
+    if previous is None and new_status == "succeeded" and order_state.is_paid(order.status) and not paid_by_another:  # type: ignore[arg-type]
+        # Another run of this step (a second worker on the same charge) inserted this payment
+        # and paid the order while we waited on the row: it is the same money, already recorded.
+        previous = "succeeded"
 
     if new_status == "succeeded":
         if previous != "succeeded":
@@ -332,6 +388,11 @@ def record_charge(
             )
             log.error("renewal.paid_after_cancel", order_id=order_id, payment_id=payment.id)
             return "stale"
+        if paid_by_another and order_state.is_paid(order.status):  # type: ignore[arg-type]
+            # Another attempt (or a webhook) paid this period first: this money is a second
+            # payment. The payment.succeeded subscriber flags it for review; nothing to apply.
+            subs.apply_renewal_paid(session, order_id)
+            return "stale"
         fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
         subs.apply_renewal_paid(session, order_id)  # no-op when order.paid already applied it
         return "renewed"
@@ -347,11 +408,66 @@ def record_charge(
         log.info("renewal.stale_result", subscription_id=sub.id, order_id=order_id, attempt=attempt)
         return "stale"
     if new_status == "processing":
-        return "processing"  # the webhook will settle it
+        # The webhook will settle it. Note the attempt, so a later failure can start dunning.
+        reason = processing_reason(payment.id, attempt)
+        if not repo.has_event(session, sub.id, order_id=order_id, reason=reason):
+            subs.note(session, sub, reason=reason, now=now, order_id=order_id)
+        return "processing"
     if new_status == "failed":
         _fail_order(session, ref, failure_code=result.failure_code, now=now)
     reason = "authentication_required" if new_status == "requires_action" else (result.failure_code or "card_declined")
     return _record_failure(session, sub, ref, attempt=attempt, reason=reason, now=now)
+
+
+def settle_failed_charge(session: Session, subscription_id: int, payment_id: int, *, now: datetime) -> Outcome:
+    """A renewal charge that came back `processing` and was later failed by the provider's
+    webhook: record the failure exactly as a synchronous one (past due, retry schedule, dunning
+    email). Idempotent per payment (a `processing_settled:<payment id>` event); a payment that
+    isn't failed, or an order or period that moved on, changes nothing. Commits."""
+    attempt_info = repo.processing_attempt(session, subscription_id, payment_id)
+    if attempt_info is None:
+        session.commit()
+        return "missing"
+    # Lock order: payment, order, subscription (as the webhook path).
+    payment = payments_repo.lock_by_provider_id(session, attempt_info.provider, attempt_info.provider_payment_id)
+    order_row = orders_repo.lock(session, attempt_info.order_id)
+    sub = repo.lock(session, subscription_id)
+    ref = repo.order_ref(session, attempt_info.order_id)
+    if payment is None or order_row is None or sub is None or ref is None:
+        session.commit()
+        return "missing"
+    settled = settled_reason(payment.id)
+    if repo.has_event(session, sub.id, order_id=ref.id, reason=settled):
+        session.commit()
+        return "not_due"
+    if (
+        payment.status != "failed"
+        or order_state.is_paid(ref.status)  # type: ignore[arg-type]
+        or not subscription_state.is_live(sub.status)
+        or sub.current_period_end != ref.period_start
+    ):
+        session.commit()
+        log.info("renewal.settle_stale", subscription_id=sub.id, payment_id=payment.id, status=payment.status)
+        return "stale"
+    subs.note(session, sub, reason=settled, now=now, order_id=ref.id)
+    expected_attempt = 0 if sub.status in ("active", "trialing") else sub.retry_count + 1
+    if expected_attempt != attempt_info.attempt:
+        session.commit()
+        log.info("renewal.settle_stale_attempt", subscription_id=sub.id, payment_id=payment.id)
+        return "stale"
+    _fail_order(session, ref, failure_code=payment.failure_code, now=now)
+    if sub.cancel_at_period_end:
+        # Canceled while the charge was settling: end it rather than dun for a period the
+        # customer asked not to pay for.
+        _cancel_at_period_end(session, sub, repo.order_ref(session, ref.id), now=now)
+        session.commit()
+        return "canceled"
+    outcome = _record_failure(
+        session, sub, ref, attempt=attempt_info.attempt, reason=payment.failure_code or "card_declined", now=now
+    )
+    session.commit()
+    log.info("renewal.settled_failed_charge", subscription_id=sub.id, payment_id=payment.id, outcome=outcome)
+    return outcome
 
 
 def _fail_order(session: Session, order: OrderRef, *, failure_code: str | None, now: datetime) -> None:

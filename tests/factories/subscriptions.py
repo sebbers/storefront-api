@@ -20,8 +20,10 @@ from app.jobs import queue
 from app.jobs.registry import get_handler
 from app.payments import get_provider
 from app.payments.fake import FakeProvider
+from app.payments.provider import ChargeResult, ProviderError
 from app.repositories import orders as orders_repo
-from app.services import fulfilment
+from app.repositories import payments as payments_repo
+from app.services import fulfilment, webhooks
 
 _seq = count(1)
 
@@ -32,6 +34,83 @@ ADDRESS = {"line1": "1 Main St", "city": "Springfield", "region": "CA", "postal_
 
 def fake_provider() -> FakeProvider:
     return FakeProvider(webhook_secret=get_provider().webhook_secret)  # type: ignore[attr-defined]
+
+
+class StrictFakeProvider(FakeProvider):
+    """FakeProvider that, like Stripe, refuses an idempotency key replayed with different
+    parameters (Stripe answers 400 idempotency_error, which reaches us as a ProviderError)."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.params_by_key: dict[str, dict[str, Any]] = {}
+
+    def charge_off_session(self, **kwargs: Any) -> ChargeResult:
+        key = kwargs["idempotency_key"]
+        params = {k: v for k, v in kwargs.items() if k != "idempotency_key"}
+        seen = self.params_by_key.setdefault(key, params)
+        if seen != params:
+            raise ProviderError(
+                "idempotency_error", "Keys for idempotent requests can only be used with the same parameters"
+            )
+        return super().charge_off_session(**kwargs)
+
+
+class ProcessingFakeProvider(StrictFakeProvider):
+    """Off-session charges on these cards come back `processing` (bank debits settle later)."""
+
+    processing_cards: set[str]
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.processing_cards = {"pm_card_processing"}
+
+    def charge_off_session(self, **kwargs: Any) -> ChargeResult:
+        result = super().charge_off_session(**kwargs)
+        if kwargs["payment_method_id"] in self.processing_cards:
+            return ChargeResult(result.id, "processing")
+        return result
+
+
+def strict_provider() -> StrictFakeProvider:
+    return StrictFakeProvider(webhook_secret=get_provider().webhook_secret)  # type: ignore[attr-defined]
+
+
+def processing_provider() -> ProcessingFakeProvider:
+    return ProcessingFakeProvider(webhook_secret=get_provider().webhook_secret)  # type: ignore[attr-defined]
+
+
+def deliver_intent_event(
+    db: Session,
+    event_type: str,
+    provider_payment_id: str,
+    order_id: int,
+    amount_cents: int,
+    now: datetime,
+    *,
+    failure_code: str | None = None,
+) -> None:
+    """Store and process a payment_intent.* webhook the way the process_webhook job does."""
+    n = next(_seq)
+    obj: dict[str, Any] = {
+        "id": provider_payment_id,
+        "amount": amount_cents,
+        "currency": "usd",
+        "metadata": {"order_id": str(order_id)},
+    }
+    if event_type == "payment_intent.succeeded":
+        obj["amount_received"] = amount_cents
+    if failure_code is not None:
+        obj["last_payment_error"] = {"code": failure_code, "message": "The bank debit failed."}
+    event_id = f"evt_{provider_payment_id}_{n}"
+    stored = payments_repo.insert_event(
+        db,
+        provider="stripe",
+        event_id=event_id,
+        type=event_type,
+        payload={"id": event_id, "type": event_type, "created": int(now.timestamp()) + n, "data": {"object": obj}},
+    )
+    assert stored is not None
+    webhooks.process(db, stored, payment_provider="fake", now=now)
 
 
 def use_provider(monkeypatch: pytest.MonkeyPatch, fake: FakeProvider) -> None:
@@ -307,6 +386,20 @@ def emails(db: Session, template: str) -> list[Any]:
         db.execute(
             text("SELECT * FROM jobs WHERE kind = 'send_email' AND payload->>'template' = :t ORDER BY id"),
             {"t": template},
+        ).all()
+    )
+
+
+def receipts_for(db: Session, order_id: int) -> list[Any]:
+    """Receipt emails for one order: the renewal receipt, or fulfilment's generic one (they
+    share the dedupe key, so there is never more than one)."""
+    return list(
+        db.execute(
+            text(
+                "SELECT * FROM jobs WHERE kind = 'send_email'"
+                " AND payload->>'template' IN ('receipt', 'renewal_receipt') AND dedupe_key = :k ORDER BY id"
+            ),
+            {"k": f"email:receipt:{order_id}"},
         ).all()
     )
 

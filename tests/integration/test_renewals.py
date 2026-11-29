@@ -24,6 +24,7 @@ from tests.factories.subscriptions import (
     make_subscription,
     make_user,
     paid_order,
+    receipts_for,
     renewal_orders,
     sub_events,
     sub_row,
@@ -91,8 +92,10 @@ def test_successful_renewal_charges_once_pays_the_order_and_extends_from_the_anc
     assert fake.count("charge") == 1
     last = sub_events(db, sid)[-1]
     assert (last.from_status, last.to_status, last.reason, last.order_id) == ("active", "active", "renewed", order.id)
-    receipts = [e for e in emails(db, "receipt") if e.payload["context"]["order_number"] == order.number]
-    assert len(receipts) == 1  # mark_order_paid's receipt, and no second one
+    (receipt,) = receipts_for(db, order.id)  # one receipt, never two
+    assert receipt.payload["template"] == "renewal_receipt"
+    ctx = receipt.payload["context"]
+    assert (ctx["order_number"], ctx["amount_cents"], ctx["period_end"]) == (order.number, 2000, MAR_31.isoformat())
     actions = set(
         db.execute(
             text("SELECT action FROM audit_log WHERE (entity_type, entity_id) IN (('payment', :p), ('order', :o))"),
@@ -262,7 +265,9 @@ def test_retries_at_1_3_5_days_then_cancel(db: Session, fake: FakeProvider) -> N
     sub = sub_row(db, sid)
     assert (sub.status, sub.ended_at) == ("canceled", first + timedelta(days=5))
     (order,) = renewal_orders(db, sid)  # one order for the period, retried
-    assert charge_keys(fake) == [f"order:{order.id}:charge"] + [f"order:{order.id}:charge:{n}" for n in (1, 2, 3)]
+    assert charge_keys(fake) == [f"order:{order.id}:charge"] + [
+        f"order:{order.id}:charge:{n}:pm_card_declined" for n in (1, 2, 3)
+    ]
     assert len(emails(db, "dunning")) == 3
     (mail,) = emails(db, "subscription_canceled")
     assert mail.payload["context"]["reason"] == "retries_exhausted"
@@ -460,8 +465,7 @@ def test_webhook_processed_before_the_job_records_the_charge(db: Session) -> Non
     assert sub_row(db, sid).current_period_end == MAR_31
     assert len([e for e in sub_events(db, sid) if e.reason == "renewed"]) == 1
     assert db.execute(text("SELECT count(*) FROM payments WHERE order_id = :o"), {"o": order.id}).scalar_one() == 1
-    receipts = [e for e in emails(db, "receipt") if e.payload["context"]["order_number"] == order.number]
-    assert len(receipts) == 1
+    assert len(receipts_for(db, order.id)) == 1
 
 
 def test_frozen_clock_drives_the_dates(db: Session, fake: FakeProvider) -> None:
@@ -496,3 +500,32 @@ def test_charge_that_succeeds_for_a_canceled_order_is_flagged_for_review(db: Ses
     assert order.status == "canceled" and sub_row(db, sid).current_period_end == FEB_28
     flagged = db.execute(text("SELECT after FROM audit_log WHERE action = 'payment.needs_review'")).scalar_one()
     assert flagged["reason"] == "paid_after_cancel" and flagged["order_id"] == order.id
+
+
+# --- cancel at period end vs. a payment that lands first ------------------------------------
+
+
+def test_cancel_at_period_end_applies_a_renewal_order_that_was_paid_meanwhile(db: Session, fake: FakeProvider) -> None:
+    """The period's order was paid (a 3DS or processing charge settled by webhook) but not yet
+    applied when the job finds cancel_at_period_end: the money is in, so the period is
+    renewed, never the paid order overwritten with canceled."""
+    _, sid = setup_due(db, pm="pm_card_authentication_required")
+    renew(db, fake, sid, FEB_28)
+    (order,) = renewal_orders(db, sid)
+    db.execute(text("UPDATE orders SET status = 'paid', paid_at = :t WHERE id = :id"), {"id": order.id, "t": FEB_28})
+    db.execute(text("UPDATE subscriptions SET cancel_at_period_end = true WHERE id = :id"), {"id": sid})
+    assert renew(db, fake, sid, FEB_28 + timedelta(days=1), retry_count=0) == "renewed"
+    assert renewal_orders(db, sid)[0].status == "paid"
+    sub = sub_row(db, sid)
+    assert (sub.status, sub.current_period_end, sub.cancel_at_period_end) == ("active", MAR_31, True)
+    # At the end of the paid period, the cancel takes effect.
+    assert renew(db, fake, sid, MAR_31) == "canceled"
+    assert sub_row(db, sid).ended_at == MAR_31
+
+
+def test_cancel_at_period_end_cancels_a_still_pending_order(db: Session, fake: FakeProvider) -> None:
+    _, sid = setup_due(db, pm="pm_card_authentication_required")
+    renew(db, fake, sid, FEB_28)
+    db.execute(text("UPDATE subscriptions SET cancel_at_period_end = true WHERE id = :id"), {"id": sid})
+    assert renew(db, fake, sid, FEB_28 + timedelta(days=1), retry_count=0) == "canceled"
+    assert renewal_orders(db, sid)[0].status == "canceled"

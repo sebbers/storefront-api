@@ -23,6 +23,7 @@ from tests.factories.subscriptions import (
     make_recurring,
     make_user,
     paid_order,
+    receipts_for,
     renewal_orders,
     sub_events,
     sub_row,
@@ -134,8 +135,7 @@ def test_full_lifecycle(client: TestClient, db: Session, monkeypatch: pytest.Mon
     june_payments = db.execute(text("SELECT status FROM payments WHERE order_id = :o ORDER BY id"), {"o": june.id})
     assert list(june_payments.scalars()) == ["failed", "failed", "succeeded"]
     assert fake.count("charge") == 7  # 4 paid periods + 2 declines + the recovery
-    receipts = {e.payload["context"]["order_number"] for e in emails(db, "receipt")}
-    assert {o.number for o in orders} <= receipts
+    assert all(len(receipts_for(db, o.id)) == 1 for o in orders)  # one receipt per renewal
     assert len(emails(db, "dunning")) == 2
     (canceled,) = emails(db, "subscription_canceled")
     assert canceled.payload["context"]["reason"] == "canceled_at_period_end"

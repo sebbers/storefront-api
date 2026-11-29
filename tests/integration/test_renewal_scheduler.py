@@ -1,7 +1,7 @@
 """The renewal_scheduler periodic job: due renewals, due retries, trial-ending notices, all
 deduped; and the renew_subscription job handler end to end."""
 
-from datetime import timedelta
+from datetime import UTC, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -65,7 +65,8 @@ def test_due_retries_are_enqueued_once_per_retry_count(db: Session) -> None:
     assert service.schedule(db, now=FEB_28).retries == 1
     assert service.schedule(db, now=FEB_28 + timedelta(minutes=5)).retries == 0
     (job,) = jobs_of(db, "renew_subscription")
-    assert job.dedupe_key == f"retry:{sid}:1"
+    end = sub_row(db, sid).current_period_end
+    assert job.dedupe_key == f"retry:{sid}:{end.astimezone(UTC).isoformat()}:1"
     assert job.payload == {"subscription_id": sid, "retry_count": 1}
 
 

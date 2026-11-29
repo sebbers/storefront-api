@@ -307,6 +307,81 @@ def trials_ending(session: Session, *, now: datetime, until: datetime, limit: in
     return [Due(r.id, _utc_req(r.current_period_end), r.retry_count) for r in rows]
 
 
+@dataclass(frozen=True)
+class FailedProcessing:
+    subscription_id: int
+    payment_id: int
+
+
+def failed_processing_charges(session: Session, *, now: datetime, limit: int) -> list[FailedProcessing]:
+    """Renewal charges that came back `processing` (a `payment_processing:<payment id>:<n>`
+    event) and were later failed by webhook, on the subscription's current-period order, not
+    yet settled. Such a subscription is always overdue (active past its period end, or past
+    due past its retry time), so the scan starts from the due indexes, not the event table."""
+    rows = session.execute(
+        text(
+            """
+            SELECT s.id AS subscription_id, p.id AS payment_id
+              FROM subscriptions s
+              JOIN orders o ON o.kind = 'renewal' AND o.subscription_id = s.id
+                           AND o.period_start = s.current_period_end
+              JOIN subscription_events e ON e.subscription_id = s.id AND e.order_id = o.id
+                                        AND e.reason LIKE 'payment_processing:%'
+              JOIN payments p ON p.order_id = o.id AND p.id::text = split_part(e.reason, ':', 2)
+             WHERE ((s.status IN ('trialing', 'active') AND s.current_period_end <= :now)
+                    OR (s.status = 'past_due' AND s.next_retry_at <= :now))
+               AND p.status = 'failed'
+               AND o.status NOT IN ('paid', 'partially_refunded', 'refunded')
+               AND NOT EXISTS (
+                     SELECT 1 FROM subscription_events d
+                      WHERE d.subscription_id = s.id AND d.order_id = o.id
+                        AND d.reason = 'processing_settled:' || p.id::text)
+             ORDER BY e.id
+             LIMIT :limit
+            """
+        ),
+        {"now": now, "limit": limit},
+    ).all()
+    return [FailedProcessing(r.subscription_id, r.payment_id) for r in rows]
+
+
+def other_succeeded_payment(session: Session, *, order_id: int, payment_id: int) -> bool:
+    return bool(
+        session.execute(
+            text("SELECT EXISTS (SELECT 1 FROM payments WHERE order_id = :o AND id <> :p AND status = 'succeeded')"),
+            {"o": order_id, "p": payment_id},
+        ).scalar_one()
+    )
+
+
+@dataclass(frozen=True)
+class ProcessingAttempt:
+    order_id: int
+    provider: str
+    provider_payment_id: str
+    attempt: int
+
+
+def processing_attempt(session: Session, subscription_id: int, payment_id: int) -> ProcessingAttempt | None:
+    """The renewal attempt a `processing` charge was made for (from its event)."""
+    row = session.execute(
+        text(
+            """
+            SELECT p.order_id, p.provider, p.provider_payment_id,
+                   split_part(e.reason, ':', 3)::int AS attempt
+              FROM subscription_events e
+              JOIN payments p ON p.order_id = e.order_id AND p.id::text = split_part(e.reason, ':', 2)
+             WHERE e.subscription_id = :sid AND p.id = :pid AND e.reason LIKE 'payment_processing:%'
+             ORDER BY e.id LIMIT 1
+            """
+        ),
+        {"sid": subscription_id, "pid": payment_id},
+    ).one_or_none()
+    if row is None:
+        return None
+    return ProcessingAttempt(row.order_id, row.provider, row.provider_payment_id, int(row.attempt))
+
+
 # --- events -----------------------------------------------------------------------------
 
 

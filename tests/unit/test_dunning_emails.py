@@ -32,10 +32,14 @@ def test_dunning_declined() -> None:
     assert "Editor &lt;Pro&gt;" in html and "<Pro>" not in html
 
 
-def test_dunning_authentication_required_asks_to_confirm() -> None:
-    subject, body, _ = dunning("authentication_required")
-    assert subject.startswith("Confirm your payment")
-    assert "authenticate" in body
+def test_dunning_authentication_required_reads_like_a_decline() -> None:
+    """There's no page to complete 3DS for a renewal, so the email must not promise one: it
+    asks for another card, like a decline."""
+    subject, body, html = dunning("authentication_required")
+    assert subject == "Your payment for Editor <Pro> didn't go through"
+    assert "verification" in body and "Update your card" in body
+    assert "Confirm payment" not in body and "authenticate the payment" not in body
+    assert "Update card" in html
 
 
 def test_dunning_no_card() -> None:

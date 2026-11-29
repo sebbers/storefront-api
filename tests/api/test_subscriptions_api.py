@@ -194,7 +194,8 @@ def test_switch_card_while_past_due_enqueues_an_immediate_retry(api: TestClient,
     assert res.status_code == 200, res.text
     (job,) = jobs_of(db, "renew_subscription")
     assert job.payload == {"subscription_id": sid, "retry_count": 1}
-    assert job.run_at == NOW and job.dedupe_key == f"card_retry:{sid}:1:{card}"
+    end = sub_row(db, sid).current_period_end.astimezone(UTC).isoformat()
+    assert job.run_at == NOW and job.dedupe_key == f"card_retry:{sid}:{end}:1:{card}"
 
 
 def test_switch_to_someone_elses_card_is_404(api: TestClient, db: Session, user: int) -> None:

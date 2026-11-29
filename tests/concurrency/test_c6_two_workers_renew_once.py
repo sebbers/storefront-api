@@ -72,7 +72,10 @@ def state(sid: int) -> dict[str, Any]:
                 {"id": sid},
             ).scalar_one(),
             "receipts": s.execute(
-                text("SELECT count(*) FROM jobs WHERE kind = 'send_email' AND payload->>'template' = 'receipt'")
+                text(
+                    "SELECT count(*) FROM jobs WHERE kind = 'send_email'"
+                    " AND payload->>'template' IN ('receipt', 'renewal_receipt')"
+                )
             ).scalar_one(),
             "paid_audits": s.execute(text("SELECT count(*) FROM audit_log WHERE action = 'order.paid'")).scalar_one(),
         }
