@@ -471,3 +471,28 @@ def test_frozen_clock_drives_the_dates(db: Session, fake: FakeProvider) -> None:
     clock.advance(days=31)
     assert renew(db, fake, sid, clock.now()) == "renewed"
     assert sub_row(db, sid).current_period_end == datetime(2031, 4, 30, 12, tzinfo=UTC)
+
+
+class CanceledMeanwhile(FakeProvider):
+    """While the charge is in flight, the period's order is canceled (and the admin ends the
+    subscription)."""
+
+    db: Session
+
+    def charge_off_session(self, **kwargs: Any) -> ChargeResult:
+        result = super().charge_off_session(**kwargs)
+        order_id = int(kwargs["metadata"]["order_id"])
+        self.db.execute(text("UPDATE orders SET status = 'canceled' WHERE id = :id"), {"id": order_id})
+        self.db.commit()
+        return result
+
+
+def test_charge_that_succeeds_for_a_canceled_order_is_flagged_for_review(db: Session) -> None:
+    provider = CanceledMeanwhile(webhook_secret=fake_provider().webhook_secret)
+    provider.db = db
+    _, sid = setup_due(db)
+    assert renew(db, provider, sid, FEB_28) == "stale"
+    (order,) = renewal_orders(db, sid)
+    assert order.status == "canceled" and sub_row(db, sid).current_period_end == FEB_28
+    flagged = db.execute(text("SELECT after FROM audit_log WHERE action = 'payment.needs_review'")).scalar_one()
+    assert flagged["reason"] == "paid_after_cancel" and flagged["order_id"] == order.id

@@ -321,8 +321,18 @@ def record_charge(
                 after={"status": "succeeded", "order_id": order_id, "amount_cents": ref.total_cents},
             )
             emit(session, "payment.succeeded", payment_id=payment.id, order_id=order_id)
-        if order.status != "canceled":
-            fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
+        if order.status == "canceled":
+            # Money moved for an order we had given up on: a person must refund or reinstate.
+            audit.record(
+                session,
+                action="payment.needs_review",
+                entity_type="payment",
+                entity_id=payment.id,
+                after={"reason": "paid_after_cancel", "order_id": order_id, "subscription_id": subscription_id},
+            )
+            log.error("renewal.paid_after_cancel", order_id=order_id, payment_id=payment.id)
+            return "stale"
+        fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
         subs.apply_renewal_paid(session, order_id)  # no-op when order.paid already applied it
         return "renewed"
 
