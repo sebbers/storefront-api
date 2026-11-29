@@ -8,7 +8,7 @@ timestamptz column so they can use an index; only the bucketing converts to a da
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from sqlalchemy import Row, text
@@ -346,6 +346,17 @@ def experiment_counts(session: Session, experiment_id: int) -> list[VariantCount
 # ---------------------------------------------------------------------------------------------
 
 
+def _range(start: date, end: date) -> dict[str, Any]:
+    """Bound parameters for an inclusive UTC date range: the dates (for generate_series) and the
+    half-open instant range [from_ts, to_ts) the timestamp filters compare against."""
+    return {
+        "start": start,
+        "end": end,
+        "from_ts": datetime.combine(start, time.min, tzinfo=UTC),
+        "to_ts": datetime.combine(end + timedelta(days=1), time.min, tzinfo=UTC),
+    }
+
+
 @dataclass(frozen=True)
 class DailyRevenue:
     day: date
@@ -353,6 +364,7 @@ class DailyRevenue:
     gross_cents: int
     refunds_cents: int
     net_cents: int
+    cumulative_net_cents: int
 
 
 def revenue_by_day(session: Session, *, start: date, end: date) -> list[DailyRevenue]:
@@ -364,15 +376,15 @@ def revenue_by_day(session: Session, *, start: date, end: date) -> list[DailyRev
                 -- The calendar spine. generate_series over dates fills every day, so a day
                 -- with no orders still appears and LEFT JOINs to zero.
                 SELECT d::date AS day
-                  FROM generate_series(CAST(:start AS date), CAST(:end AS date), interval '1 day') AS d
+                  FROM generate_series(CAST(:start AS timestamp), CAST(:end AS timestamp), interval '1 day') AS d
             ),
             sales AS (
                 SELECT (o.paid_at AT TIME ZONE 'UTC')::date AS day,
                        count(*)                             AS orders,
                        sum(o.total_cents)                   AS gross_cents
                   FROM orders o
-                 WHERE o.paid_at >= CAST(:start AS date) AT TIME ZONE 'UTC'
-                   AND o.paid_at <  (CAST(:end AS date) + 1) AT TIME ZONE 'UTC'
+                 WHERE o.paid_at >= :from_ts
+                   AND o.paid_at <  :to_ts
                  GROUP BY 1
             ),
             refunded AS (
@@ -380,25 +392,36 @@ def revenue_by_day(session: Session, *, start: date, end: date) -> list[DailyRev
                        sum(r.amount_cents)                     AS refunds_cents
                   FROM refunds r
                  WHERE r.status = 'succeeded'
-                   AND r.created_at >= CAST(:start AS date) AT TIME ZONE 'UTC'
-                   AND r.created_at <  (CAST(:end AS date) + 1) AT TIME ZONE 'UTC'
+                   AND r.created_at >= :from_ts
+                   AND r.created_at <  :to_ts
                  GROUP BY 1
             )
             SELECT days.day,
                    coalesce(s.orders, 0)                                       AS orders,
                    coalesce(s.gross_cents, 0)                                  AS gross_cents,
                    coalesce(r.refunds_cents, 0)                                AS refunds_cents,
-                   coalesce(s.gross_cents, 0) - coalesce(r.refunds_cents, 0)   AS net_cents
+                   coalesce(s.gross_cents, 0) - coalesce(r.refunds_cents, 0)   AS net_cents,
+                   -- Running total for the chart: a window over the ordered days.
+                   sum(coalesce(s.gross_cents, 0) - coalesce(r.refunds_cents, 0))
+                       OVER (ORDER BY days.day)                                AS cumulative_net_cents
               FROM days
               LEFT JOIN sales s    USING (day)
               LEFT JOIN refunded r USING (day)
              ORDER BY days.day
             """
         ),
-        {"start": start, "end": end},
+        _range(start, end),
     ).all()
     return [
-        DailyRevenue(r.day, int(r.orders), int(r.gross_cents), int(r.refunds_cents), int(r.net_cents)) for r in rows
+        DailyRevenue(
+            r.day,
+            int(r.orders),
+            int(r.gross_cents),
+            int(r.refunds_cents),
+            int(r.net_cents),
+            int(r.cumulative_net_cents),
+        )
+        for r in rows
     ]
 
 
@@ -452,8 +475,8 @@ def active_subscriptions_by_day(session: Session, *, start: date, end: date) -> 
                   FROM subscription_events
             ),
             days AS (
-                SELECT d::date AS day, (d::date + 1) AT TIME ZONE 'UTC' AS day_end
-                  FROM generate_series(CAST(:start AS date), CAST(:end AS date), interval '1 day') AS d
+                SELECT d::date AS day, (d + interval '1 day') AT TIME ZONE 'UTC' AS day_end
+                  FROM generate_series(CAST(:start AS timestamp), CAST(:end AS timestamp), interval '1 day') AS d
             )
             SELECT days.day,
                    count(i.subscription_id) AS active
@@ -466,7 +489,7 @@ def active_subscriptions_by_day(session: Session, *, start: date, end: date) -> 
              ORDER BY days.day
             """
         ),
-        {"start": start, "end": end},
+        _range(start, end),
     ).all()
     return [(r.day, int(r.active)) for r in rows]
 
@@ -494,8 +517,8 @@ def churn(session: Session, *, start: date, end: date) -> Churn:
                   FROM subscription_events
             ),
             bounds AS (
-                SELECT CAST(:start AS date) AT TIME ZONE 'UTC'     AS period_start,
-                       (CAST(:end AS date) + 1) AT TIME ZONE 'UTC' AS period_end
+                SELECT CAST(:from_ts AS timestamptz) AS period_start,
+                       CAST(:to_ts AS timestamptz)   AS period_end
             ),
             base AS (
                 -- Paying at the instant the period starts.
@@ -517,7 +540,7 @@ def churn(session: Session, *, start: date, end: date) -> Churn:
                    (SELECT count(*) FROM churned) AS churned
             """
         ),
-        {"start": start, "end": end},
+        _range(start, end),
     ).one()
     return Churn(int(row.active_at_start), int(row.churned))
 
@@ -535,11 +558,11 @@ def refund_totals(session: Session, *, start: date, end: date) -> RefundTotals:
             SELECT count(*) AS n, coalesce(sum(amount_cents), 0) AS total_cents
               FROM refunds
              WHERE status = 'succeeded'
-               AND created_at >= CAST(:start AS date) AT TIME ZONE 'UTC'
-               AND created_at <  (CAST(:end AS date) + 1) AT TIME ZONE 'UTC'
+               AND created_at >= :from_ts
+               AND created_at <  :to_ts
             """
         ),
-        {"start": start, "end": end},
+        _range(start, end),
     ).one()
     return RefundTotals(int(row.n), int(row.total_cents))
 
@@ -565,8 +588,8 @@ def top_products(session: Session, *, start: date, end: date, limit: int) -> lis
                 SELECT oi.product_id, oi.order_id, oi.quantity, oi.line_total_cents
                   FROM order_items oi
                   JOIN orders o ON o.id = oi.order_id
-                 WHERE o.paid_at >= CAST(:start AS date) AT TIME ZONE 'UTC'
-                   AND o.paid_at <  (CAST(:end AS date) + 1) AT TIME ZONE 'UTC'
+                 WHERE o.paid_at >= :from_ts
+                   AND o.paid_at <  :to_ts
             ),
             per_product AS (
                 SELECT product_id,
@@ -587,7 +610,7 @@ def top_products(session: Session, *, start: date, end: date, limit: int) -> lis
              LIMIT :limit
             """
         ),
-        {"start": start, "end": end, "limit": limit},
+        {**_range(start, end), "limit": limit},
     ).all()
     return [
         ProductRevenue(int(r.rank), r.product_id, r.name, int(r.units), int(r.orders), int(r.revenue_cents))
@@ -610,8 +633,8 @@ def funnel(session: Session, *, start: date, end: date) -> list[tuple[str, int]]
                 SELECT visitor_id, name, occurred_at
                   FROM events
                  WHERE name IN ('page_view', 'add_to_cart', 'checkout_started', 'order_paid')
-                   AND occurred_at >= CAST(:start AS date) AT TIME ZONE 'UTC'
-                   AND occurred_at <  (CAST(:end AS date) + 1) AT TIME ZONE 'UTC'
+                   AND occurred_at >= :from_ts
+                   AND occurred_at <  :to_ts
             ),
             -- Each step: the first time a visitor did it after reaching the previous step.
             viewed AS (
@@ -646,6 +669,6 @@ def funnel(session: Session, *, start: date, end: date) -> list[tuple[str, int]]
                    (SELECT count(*) FROM paid)        AS order_paid
             """
         ),
-        {"start": start, "end": end},
+        _range(start, end),
     ).one()
     return [(step, int(getattr(row, step))) for step in FUNNEL_STEPS]

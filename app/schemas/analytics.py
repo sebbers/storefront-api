@@ -135,6 +135,7 @@ class DayMetrics(BaseModel):
     gross_cents: int
     refunds_cents: int
     net_cents: int
+    cumulative_net_cents: int = Field(description="Net revenue from the first day of the range through this one")
     active_subscriptions: int
 
 
