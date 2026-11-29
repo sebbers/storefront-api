@@ -3,7 +3,8 @@
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import count
 from typing import Any
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Connection, text
 from sqlalchemy.orm import Session
 
+from app import events
 from app.db import get_engine, new_session
 from tests.factories import login, make_user
 
@@ -96,6 +98,37 @@ def idem_key() -> str:
 
 
 NOW = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+
+def _start_subscription(session: Session, *, order_id: int, user_id: int) -> None:
+    """Stand-in for the subscriptions track's order.paid subscriber: a paid order for a
+    recurring price starts a live subscription, unless this transaction can already see one
+    (a plain check, like any subscriber would make; the unique index is the real guard)."""
+    session.execute(
+        text(
+            """
+            INSERT INTO subscriptions (user_id, product_id, price_id, status, current_period_start,
+                                       current_period_end, anchor_day)
+            SELECT o.user_id, i.product_id, i.price_id, 'active', o.paid_at, o.paid_at + interval '1 month',
+                   extract(day FROM o.paid_at)::int
+              FROM orders o JOIN order_items i ON i.order_id = o.id
+             WHERE o.id = :o AND i.price_kind = 'recurring'
+               AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.user_id = o.user_id
+                                 AND s.product_id = i.product_id AND s.status IN ('trialing', 'active', 'past_due'))
+            """
+        ),
+        {"o": order_id},
+    )
+
+
+@contextmanager
+def subscription_subscriber() -> Iterator[None]:
+    """Register _start_subscription on order.paid for the duration of a test."""
+    events.on("order.paid")(_start_subscription)
+    try:
+        yield
+    finally:
+        events._subscribers["order.paid"].remove(_start_subscription)
 
 
 # ---------------------------------------------------------------- concurrency

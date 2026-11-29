@@ -99,6 +99,13 @@ def code_price(session: Session, price_id: int) -> CodePrice | None:
     )
 
 
+def lock_subscription_slot(session: Session, user_id: int, product_id: int) -> None:
+    """Serialize redemptions that could start a subscription to one product for one user, so
+    the has_live_subscription check below can't be passed by two of them at once. Released at
+    the end of the transaction."""
+    session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": f"sub:{user_id}:{product_id}"})
+
+
 def has_live_subscription(session: Session, user_id: int, product_id: int) -> bool:
     """The subscriptions table allows one live subscription per user per product."""
     return (
@@ -114,7 +121,13 @@ def has_live_subscription(session: Session, user_id: int, product_id: int) -> bo
 
 
 def insert_redemption_item(session: Session, order_id: int, price: CodePrice) -> int:
-    """The order item snapshot of what the code grants: one unit at no charge."""
+    """The order item snapshot of what the code grants: one unit at no charge.
+
+    Deliberate: unit_amount_cents, line_total_cents and the tax columns are 0/NULL because the
+    redemption order totals 0 (the code was paid for elsewhere, e.g. by a reseller), so the
+    items sum to the order. Revenue/MRR reports and the subscriptions subscriber must read a
+    recurring price's renewal amount from prices.amount_cents via price_id, never from this
+    item. delivers_license_key and download_url are snapshotted like checkout's items."""
     return int(
         session.execute(
             text(

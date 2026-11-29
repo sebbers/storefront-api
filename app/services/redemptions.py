@@ -11,6 +11,11 @@ POST /account/redeem, with an Idempotency-Key:
    a recurring price) and enqueues the receipt. Store the response on the idempotency key.
    COMMIT. Any failure rolls the claim back with everything else, so the code stays usable.
 
+   For a recurring price, the already_subscribed check runs under an advisory lock per
+   (user, product), so two codes for one product redeemed at once can't both pass it, and a
+   subscriptions_one_live violation raised while paying (a checkout for that product paid at
+   the same moment) is reported as the same 409 instead of a 500.
+
 Codes are 16 Crockford base32 characters from `secrets` (80 bits), shown in groups of four:
 ABCD-EFGH-JKMN-PQRS. Input is forgiving the Crockford way: case, spaces and dashes don't
 matter, and O/I/L read as 0/1/1.
@@ -24,6 +29,7 @@ from datetime import datetime
 from typing import Any
 
 import structlog
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import audit
@@ -115,12 +121,15 @@ def _redeem(session: Session, user: CurrentUser, code: str | None, *, now: datet
         raise _code_not_found()
     price = repo.code_price(session, claimed.price_id)
     assert price is not None  # redeem_codes.price_id is a foreign key
-    if price.price_kind == "recurring" and repo.has_live_subscription(session, user.id, price.product_id):
-        raise Conflict(
-            "already_subscribed",
-            f"You already have a subscription to {price.product_name}; this code is still unused",
-            field="code",
-        )
+    already_subscribed = Conflict(
+        "already_subscribed",
+        f"You already have a subscription to {price.product_name}; this code is still unused",
+        field="code",
+    )
+    if price.price_kind == "recurring":
+        repo.lock_subscription_slot(session, user.id, price.product_id)
+        if repo.has_live_subscription(session, user.id, price.product_id):
+            raise already_subscribed
 
     order = orders_repo.insert_order(
         session,
@@ -138,7 +147,16 @@ def _redeem(session: Session, user: CurrentUser, code: str | None, *, now: datet
     repo.link_order(session, claimed.id, order.id)
     locked = orders_repo.lock(session, order.id)
     assert locked is not None
-    fulfilment.mark_order_paid(session, locked, now=now, payment_id=None)
+    try:
+        # A checkout for the same product paid at this moment can still start the subscription
+        # first (it doesn't take our advisory lock); the order.paid subscriber's insert then
+        # violates subscriptions_one_live. Map that to the same 409; the caller rolls back.
+        with session.begin_nested():
+            fulfilment.mark_order_paid(session, locked, now=now, payment_id=None)
+    except IntegrityError as exc:
+        if _constraint(exc) == "subscriptions_one_live":
+            raise already_subscribed from exc
+        raise
     paid = orders_repo.get(session, order.id) or locked
     audit.record(
         session,
@@ -167,6 +185,11 @@ def _redeem(session: Session, user: CurrentUser, code: str | None, *, now: datet
         "price_kind": price.price_kind,
         "redeemed_at": claimed.redeemed_at.isoformat(),
     }
+
+
+def _constraint(exc: IntegrityError) -> str | None:
+    diag = getattr(exc.orig, "diag", None)
+    return getattr(diag, "constraint_name", None)
 
 
 # ---------------------------------------------------------------- admin

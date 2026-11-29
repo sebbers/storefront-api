@@ -102,13 +102,21 @@ class DiscountRedemptionOut(BaseModel):
 
 # ---------------------------------------------------------------- redeem codes
 
+CODE_FORMAT = (
+    "16 Crockford base32 characters (0-9, A-Z without I, L, O, U; 80 random bits) in four groups"
+    " of four: ABCD-EFGH-JKMN-PQRS (19 characters with dashes)"
+)
+
 
 class RedeemIn(BaseModel):
-    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] = Field(
+        description=f"{CODE_FORMAT}. Input is forgiving: case, spaces and dashes are ignored,"
+        " O reads as 0, I and L as 1"
+    )
 
 
 class RedeemOut(BaseModel):
-    code: str
+    code: str = Field(description=f"The canonical form: {CODE_FORMAT}")
     order_number: str
     order_status: str
     product_id: int
@@ -131,12 +139,12 @@ class RedeemBatchOut(BaseModel):
     price_id: int
     product_name: str
     count: int
-    codes: list[str]
+    codes: list[str] = Field(description=f"Each code: {CODE_FORMAT}")
 
 
 class RedeemCodeOut(BaseModel):
     id: int
-    code: str
+    code: str = Field(description=CODE_FORMAT)
     batch: str
     price_id: int
     product_id: int

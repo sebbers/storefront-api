@@ -16,7 +16,7 @@ from app.errors import AppError
 from app.services import redemptions
 from tests.factories import make_product, make_user
 from tests.factories.commerce import add_keys
-from tests.factories.promotions import idem_key, make_redeem_code, race
+from tests.factories.promotions import idem_key, make_redeem_code, race, subscription_subscriber
 
 
 def setup(n_users: int) -> tuple[str, list[CurrentUser]]:
@@ -84,3 +84,34 @@ def test_redeem_many_users_race_through_the_full_flow(committed_db: None) -> Non
         # Losers' idempotency keys were released (nothing was committed for them).
         keys = s.execute(text("SELECT user_id, status FROM idempotency_keys")).all()
         assert [(k.user_id, k.status) for k in keys] == [(winner, "completed")]
+
+
+def test_redeem_two_codes_for_one_subscription_product_at_once(committed_db: None) -> None:
+    """One customer redeems two codes for the same recurring product at the same moment. With
+    a subscriber starting the subscription on order.paid, exactly one redemption succeeds; the
+    other gets 409 already_subscribed (not a 500 from subscriptions_one_live) and its code stays
+    unused."""
+    with new_session() as s:
+        product, price = make_product(s, kind="recurring", interval="month")
+        codes = [make_redeem_code(s, price) for _ in range(2)]
+        uid = make_user(s)
+        s.commit()
+    user = CurrentUser(uid, f"u{uid}@example.com", "Subscriber", "customer", True, 0)
+    now = datetime.now(UTC)
+
+    def claim(code: str) -> Callable[[Session], object]:
+        return lambda s: redemptions._redeem(s, user, code, now=now)
+
+    with subscription_subscriber():
+        results, errors = race([claim(c) for c in codes])
+    assert len(results) == 1 and len(errors) == 1, errors
+    assert isinstance(errors[0], AppError) and errors[0].code == "already_subscribed"
+    with new_session() as s:
+        live = s.execute(
+            text("SELECT count(*) FROM subscriptions WHERE user_id = :u AND product_id = :p"), {"u": uid, "p": product}
+        ).scalar_one()
+        assert live == 1
+        rows = s.execute(text("SELECT code, redeemed_by, order_id FROM redeem_codes ORDER BY id")).all()
+        assert sorted(r.redeemed_by is None for r in rows) == [False, True]
+        assert all((r.redeemed_by is None) == (r.order_id is None) for r in rows)
+        assert s.execute(text("SELECT count(*) FROM orders")).scalar_one() == 1
