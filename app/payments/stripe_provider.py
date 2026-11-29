@@ -1,0 +1,216 @@
+"""The real payment provider: Stripe, through the official SDK (StripeClient, API v1).
+
+Stripe only moves money; our database owns the billing state. Every mutating call passes an
+idempotency key derived from our own rows ("order:<id>:pi", "customer:<user_id>", the refund
+id), so a retried request returns the original object instead of charging again (C2, C7).
+
+SDK errors never escape this module: card failures on off-session charges become a
+ChargeResult (failed, or requires_action for 3D Secure), everything else a ProviderError.
+"""
+
+import json
+from typing import Any, Literal, cast
+
+import stripe
+
+from app.payments.provider import (
+    CardDetails,
+    ChargeResult,
+    InvalidSignature,
+    PaymentIntent,
+    ProviderError,
+    RefundResult,
+    SetupIntent,
+    WebhookEvent,
+)
+
+IntentStatus = Literal["requires_payment_method", "requires_action", "processing", "succeeded", "canceled"]
+
+_INTENT_STATUS: dict[str, IntentStatus] = {
+    "requires_payment_method": "requires_payment_method",
+    "requires_confirmation": "requires_payment_method",
+    "requires_action": "requires_action",
+    "processing": "processing",
+    "requires_capture": "processing",
+    "succeeded": "succeeded",
+    "canceled": "canceled",
+}
+
+
+def _provider_error(exc: stripe.StripeError) -> ProviderError:
+    code = exc.code or type(exc).__name__
+    return ProviderError(str(code), exc.user_message or str(exc) or "Stripe request failed")
+
+
+class StripeProvider:
+    name = "stripe"
+
+    def __init__(self, secret_key: str, webhook_secret: str, *, client: stripe.StripeClient | None = None):
+        if client is None and not secret_key:
+            raise RuntimeError("STRIPE_SECRET_KEY is not set")
+        self._client = client or stripe.StripeClient(secret_key, max_network_retries=2)
+        self._webhook_secret = webhook_secret
+
+    # --- customers and one-time payments ---------------------------------------------------
+
+    def create_customer(self, *, email: str, name: str, idempotency_key: str) -> str:
+        try:
+            customer = self._client.v1.customers.create(
+                params={"email": email, "name": name}, options={"idempotency_key": idempotency_key}
+            )
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        return str(customer.id)
+
+    def create_payment_intent(
+        self,
+        *,
+        amount_cents: int,
+        currency: str,
+        customer_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str],
+        save_payment_method: bool = False,
+    ) -> PaymentIntent:
+        params: dict[str, Any] = {
+            "amount": amount_cents,
+            "currency": currency.lower(),
+            "customer": customer_id,
+            "metadata": metadata,
+            "automatic_payment_methods": {"enabled": True},
+        }
+        if save_payment_method:
+            params["setup_future_usage"] = "off_session"
+        try:
+            intent = self._client.v1.payment_intents.create(
+                params=cast(Any, params), options={"idempotency_key": idempotency_key}
+            )
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        return PaymentIntent(
+            id=str(intent.id),
+            client_secret=str(intent.client_secret),
+            status=_INTENT_STATUS.get(str(intent.status), "requires_payment_method"),
+            amount_cents=int(intent.amount),
+        )
+
+    # --- renewals: off-session charges --------------------------------------------------------
+
+    def charge_off_session(
+        self,
+        *,
+        amount_cents: int,
+        currency: str,
+        customer_id: str,
+        payment_method_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str],
+    ) -> ChargeResult:
+        params: dict[str, Any] = {
+            "amount": amount_cents,
+            "currency": currency.lower(),
+            "customer": customer_id,
+            "payment_method": payment_method_id,
+            "off_session": True,
+            "confirm": True,
+            "metadata": metadata,
+        }
+        try:
+            intent = self._client.v1.payment_intents.create(
+                params=cast(Any, params), options={"idempotency_key": idempotency_key}
+            )
+        except stripe.CardError as exc:
+            return self._card_failure(exc)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        status = str(intent.status)
+        if status == "succeeded":
+            return ChargeResult(str(intent.id), "succeeded")
+        if status in ("processing", "requires_capture"):
+            return ChargeResult(str(intent.id), "processing")
+        if status == "requires_action":
+            return ChargeResult(str(intent.id), "requires_action", "authentication_required", "Authentication needed")
+        error = intent.last_payment_error
+        return ChargeResult(
+            str(intent.id),
+            "failed",
+            str(getattr(error, "code", None) or "payment_failed"),
+            str(getattr(error, "message", None) or "The payment failed"),
+        )
+
+    @staticmethod
+    def _card_failure(exc: stripe.CardError) -> ChargeResult:
+        """A declined off-session charge. Stripe answers 402 and includes the intent it created,
+        so the failure is tied to an id we can store and retry later."""
+        body = exc.json_body if isinstance(exc.json_body, dict) else {}
+        error = body.get("error", {}) if isinstance(body, dict) else {}
+        intent = error.get("payment_intent") or {}
+        intent_id = str(intent.get("id") or error.get("payment_intent_id") or "")
+        code = str(exc.code or error.get("code") or "card_declined")
+        message = exc.user_message or str(error.get("message") or "Your card was declined.")
+        if code == "authentication_required" or intent.get("status") == "requires_action":
+            return ChargeResult(intent_id, "requires_action", "authentication_required", message)
+        return ChargeResult(intent_id, "failed", str(error.get("decline_code") or code), message)
+
+    # --- refunds, saved cards -----------------------------------------------------------------
+
+    def refund(self, *, payment_id: str, amount_cents: int, idempotency_key: str) -> RefundResult:
+        try:
+            refund = self._client.v1.refunds.create(
+                params={"payment_intent": payment_id, "amount": amount_cents},
+                options={"idempotency_key": idempotency_key},
+            )
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        status = str(refund.status)
+        mapped: Literal["pending", "succeeded", "failed"] = (
+            "succeeded" if status == "succeeded" else "failed" if status in ("failed", "canceled") else "pending"
+        )
+        return RefundResult(str(refund.id), mapped)
+
+    def create_setup_intent(self, *, customer_id: str, idempotency_key: str) -> SetupIntent:
+        try:
+            intent = self._client.v1.setup_intents.create(
+                params={
+                    "customer": customer_id,
+                    "usage": "off_session",
+                    "automatic_payment_methods": {"enabled": True},
+                },
+                options={"idempotency_key": idempotency_key},
+            )
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        return SetupIntent(str(intent.id), str(intent.client_secret))
+
+    def get_payment_method(self, payment_method_id: str) -> CardDetails:
+        try:
+            pm = self._client.v1.payment_methods.retrieve(payment_method_id)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        card = pm.card
+        if card is None:
+            raise ProviderError("not_a_card", "Only cards are supported")
+        return CardDetails(str(pm.id), str(card.brand), str(card.last4), int(card.exp_month), int(card.exp_year))
+
+    def detach_payment_method(self, payment_method_id: str) -> None:
+        try:
+            self._client.v1.payment_methods.detach(payment_method_id)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+
+    # --- webhooks -------------------------------------------------------------------------------
+
+    def parse_webhook(self, payload: bytes, signature: str | None) -> WebhookEvent:
+        """Verify the Stripe-Signature header against the raw body (tolerance 5 minutes)."""
+        if not signature:
+            raise InvalidSignature("missing signature")
+        if not self._webhook_secret:
+            raise InvalidSignature("STRIPE_WEBHOOK_SECRET is not set")
+        try:
+            stripe.Webhook.construct_event(payload, signature, self._webhook_secret)
+        except stripe.SignatureVerificationError as exc:
+            raise InvalidSignature(str(exc)) from exc
+        except ValueError as exc:
+            raise InvalidSignature("payload is not valid JSON") from exc
+        raw = json.loads(payload)
+        return WebhookEvent(str(raw["id"]), str(raw["type"]), raw.get("data", {}).get("object", {}), raw)

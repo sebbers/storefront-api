@@ -1,0 +1,265 @@
+"""StripeProvider against the real stripe SDK with its HTTP layer replaced (no network)."""
+
+import hashlib
+import hmac
+import json
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+import stripe
+
+from app.payments.provider import InvalidSignature, ProviderError
+from app.payments.stripe_provider import StripeProvider
+
+WHSEC = "whsec_test_secret"
+
+
+class RecordingHTTP(stripe.HTTPClient):
+    """Answers each (method, path) with a canned response and records what was sent."""
+
+    name = "recording"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.responses: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
+        self.requests: list[dict[str, Any]] = []
+
+    def respond(self, method: str, path: str, body: dict[str, Any], status: int = 200) -> None:
+        self.responses[(method, path)] = (status, body)
+
+    def request(
+        self, method: str, url: str, headers: Any, post_data: Any = None, *, _usage: Any = None
+    ) -> tuple[str, int, dict[str, str]]:
+        path = urlparse(url).path
+        raw = post_data.decode() if isinstance(post_data, bytes) else (post_data or "")
+        params = {k: v[0] for k, v in parse_qs(raw).items()}
+        self.requests.append({"method": method.upper(), "path": path, "headers": dict(headers or {}), "params": params})
+        status, body = self.responses[(method.upper(), path)]
+        return json.dumps(body), status, {"request-id": "req_test"}
+
+    def close(self) -> None:
+        pass
+
+    @property
+    def last(self) -> dict[str, Any]:
+        return self.requests[-1]
+
+
+@pytest.fixture
+def http() -> RecordingHTTP:
+    return RecordingHTTP()
+
+
+@pytest.fixture
+def provider(http: RecordingHTTP) -> StripeProvider:
+    client = stripe.StripeClient("sk_test_123", http_client=http, max_network_retries=0)
+    return StripeProvider("sk_test_123", WHSEC, client=client)
+
+
+def intent(
+    id: str = "pi_1", status: str = "requires_payment_method", amount: int = 4900, **extra: Any
+) -> dict[str, Any]:
+    return {
+        "id": id,
+        "object": "payment_intent",
+        "status": status,
+        "amount": amount,
+        "client_secret": f"{id}_secret",
+        **extra,
+    }
+
+
+def card_error(code: str, intent_status: str, decline_code: str | None = None) -> dict[str, Any]:
+    error: dict[str, Any] = {
+        "type": "card_error",
+        "code": code,
+        "message": "Your card was declined." if code == "card_declined" else "Authentication required.",
+        "payment_intent": intent("pi_off", intent_status),
+    }
+    if decline_code:
+        error["decline_code"] = decline_code
+    return {"error": error}
+
+
+def test_requires_a_secret_key() -> None:
+    with pytest.raises(RuntimeError):
+        StripeProvider("", WHSEC)
+
+
+def test_name() -> None:
+    assert StripeProvider.name == "stripe"
+
+
+def test_create_customer(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/customers", {"id": "cus_1", "object": "customer"})
+    assert provider.create_customer(email="a@b.com", name="Ada", idempotency_key="customer:7") == "cus_1"
+    assert http.last["params"] == {"email": "a@b.com", "name": "Ada"}
+    assert http.last["headers"]["Idempotency-Key"] == "customer:7"
+    assert http.last["headers"]["Authorization"] == "Bearer sk_test_123"
+
+
+def test_create_payment_intent(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/payment_intents", intent())
+    pi = provider.create_payment_intent(
+        amount_cents=4900,
+        currency="USD",
+        customer_id="cus_1",
+        idempotency_key="order:5:pi",
+        metadata={"order_id": "5"},
+    )
+    assert (pi.id, pi.client_secret, pi.status, pi.amount_cents) == (
+        "pi_1",
+        "pi_1_secret",
+        "requires_payment_method",
+        4900,
+    )
+    params = http.last["params"]
+    assert params["amount"] == "4900" and params["currency"] == "usd" and params["customer"] == "cus_1"
+    assert params["metadata[order_id]"] == "5" and params["automatic_payment_methods[enabled]"] == "true"
+    assert "setup_future_usage" not in params
+    assert http.last["headers"]["Idempotency-Key"] == "order:5:pi"
+
+
+def test_create_payment_intent_saving_the_card(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/payment_intents", intent(status="requires_confirmation"))
+    pi = provider.create_payment_intent(
+        amount_cents=900,
+        currency="usd",
+        customer_id="cus_1",
+        idempotency_key="k",
+        metadata={},
+        save_payment_method=True,
+    )
+    assert http.last["params"]["setup_future_usage"] == "off_session"
+    assert pi.status == "requires_payment_method"
+
+
+def test_create_payment_intent_api_error_becomes_provider_error(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond(
+        "POST",
+        "/v1/payment_intents",
+        {"error": {"type": "invalid_request_error", "code": "amount_too_small", "message": "Amount too small"}},
+        status=400,
+    )
+    with pytest.raises(ProviderError) as exc:
+        provider.create_payment_intent(
+            amount_cents=1, currency="usd", customer_id="c", idempotency_key="k", metadata={}
+        )
+    assert exc.value.code == "amount_too_small"
+
+
+def charge(provider: StripeProvider) -> Any:
+    return provider.charge_off_session(
+        amount_cents=900,
+        currency="usd",
+        customer_id="cus_1",
+        payment_method_id="pm_1",
+        idempotency_key="order:9:charge",
+        metadata={"order_id": "9"},
+    )
+
+
+def test_off_session_charge_succeeds(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/payment_intents", intent("pi_off", "succeeded", 900))
+    result = charge(provider)
+    assert (result.id, result.status) == ("pi_off", "succeeded")
+    params = http.last["params"]
+    assert params["off_session"] == "true" and params["confirm"] == "true" and params["payment_method"] == "pm_1"
+    assert http.last["headers"]["Idempotency-Key"] == "order:9:charge"
+
+
+def test_off_session_card_declined(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond(
+        "POST", "/v1/payment_intents", card_error("card_declined", "requires_payment_method", "insufficient_funds"), 402
+    )
+    result = charge(provider)
+    assert (result.id, result.status, result.failure_code) == ("pi_off", "failed", "insufficient_funds")
+    assert result.failure_message == "Your card was declined."
+
+
+def test_off_session_authentication_required(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/payment_intents", card_error("authentication_required", "requires_action"), 402)
+    result = charge(provider)
+    assert (result.id, result.status, result.failure_code) == ("pi_off", "requires_action", "authentication_required")
+
+
+def test_off_session_processing(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/payment_intents", intent("pi_off", "processing", 900))
+    assert charge(provider).status == "processing"
+
+
+@pytest.mark.parametrize(
+    ("stripe_status", "ours"),
+    [("succeeded", "succeeded"), ("pending", "pending"), ("failed", "failed"), ("canceled", "failed")],
+)
+def test_refund(provider: StripeProvider, http: RecordingHTTP, stripe_status: str, ours: str) -> None:
+    http.respond("POST", "/v1/refunds", {"id": "re_1", "object": "refund", "status": stripe_status})
+    result = provider.refund(payment_id="pi_1", amount_cents=500, idempotency_key="refund:3")
+    assert (result.id, result.status) == ("re_1", ours)
+    assert http.last["params"] == {"payment_intent": "pi_1", "amount": "500"}
+    assert http.last["headers"]["Idempotency-Key"] == "refund:3"
+
+
+def test_setup_intent(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/setup_intents", {"id": "seti_1", "object": "setup_intent", "client_secret": "seti_1_s"})
+    result = provider.create_setup_intent(customer_id="cus_1", idempotency_key="setup:1")
+    assert (result.id, result.client_secret) == ("seti_1", "seti_1_s")
+    assert http.last["params"]["usage"] == "off_session" and http.last["headers"]["Idempotency-Key"] == "setup:1"
+
+
+def test_payment_method_details_and_detach(provider: StripeProvider, http: RecordingHTTP) -> None:
+    pm = {
+        "id": "pm_1",
+        "object": "payment_method",
+        "card": {"brand": "visa", "last4": "4242", "exp_month": 12, "exp_year": 2030},
+    }
+    http.respond("GET", "/v1/payment_methods/pm_1", pm)
+    details = provider.get_payment_method("pm_1")
+    assert (details.brand, details.last4, details.exp_month, details.exp_year) == ("visa", "4242", 12, 2030)
+    http.respond("POST", "/v1/payment_methods/pm_1/detach", {**pm, "customer": None})
+    provider.detach_payment_method("pm_1")
+    assert http.last["path"] == "/v1/payment_methods/pm_1/detach"
+
+
+def sign(payload: bytes, secret: str = WHSEC, ts: int | None = None) -> str:
+    ts = int(time.time()) if ts is None else ts
+    mac = hmac.new(secret.encode(), f"{ts}.".encode() + payload, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={mac}"
+
+
+EVENT = json.dumps(
+    {
+        "id": "evt_1",
+        "object": "event",
+        "type": "payment_intent.succeeded",
+        "data": {"object": intent(status="succeeded")},
+    }
+).encode()
+
+
+def test_webhook_verified_on_raw_body(provider: StripeProvider) -> None:
+    event = provider.parse_webhook(EVENT, sign(EVENT))
+    assert (event.id, event.type, event.data["id"]) == ("evt_1", "payment_intent.succeeded", "pi_1")
+    assert event.raw["data"]["object"]["status"] == "succeeded"
+
+
+@pytest.mark.parametrize(
+    "signature",
+    [None, "", sign(EVENT, secret="whsec_other"), sign(EVENT, ts=int(time.time()) - 3600), "garbage"],
+)
+def test_webhook_bad_signatures(provider: StripeProvider, signature: str | None) -> None:
+    with pytest.raises(InvalidSignature):
+        provider.parse_webhook(EVENT, signature)
+
+
+def test_webhook_tampered_body(provider: StripeProvider) -> None:
+    with pytest.raises(InvalidSignature):
+        provider.parse_webhook(EVENT.replace(b"pi_1", b"pi_2"), sign(EVENT))
+
+
+def test_webhook_without_configured_secret(http: RecordingHTTP) -> None:
+    p = StripeProvider("sk", "", client=stripe.StripeClient("sk", http_client=http))
+    with pytest.raises(InvalidSignature):
+        p.parse_webhook(EVENT, sign(EVENT))
