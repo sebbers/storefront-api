@@ -7,8 +7,10 @@ exporter (`<endpoint>/v1/traces`) and instruments:
   telemetry, configured by `fastapi_telemetry`; health, readiness and /metrics excluded),
 - SQLAlchemy: one client span per statement on the app's engine, children of the request or
   job span (`trace_engine`: our own engine-event hooks; the contrib instrumentation doesn't
-  support SQLAlchemy 2.1). The span carries the SQL text with its placeholders, never the
-  bound values, so no customer data lands in the trace backend,
+  support SQLAlchemy 2.1). Statements outside any span (the idle worker's claim poll, the
+  periodic enqueue, /readyz) are not traced: they would each be an orphan one-span trace.
+  The span carries the SQL text with its placeholders, never the bound values, so no
+  customer data lands in the trace backend,
 - httpx: outgoing calls (tax service, email API, OAuth), with W3C trace context propagated,
 - the worker: one span per job (`job_span`), with the job kind, id, attempts and outcome,
 - structlog: every log line written inside a span carries `trace_id` and `span_id`, so a
@@ -162,6 +164,11 @@ def trace_engine(engine: Engine, tracer: trace.Tracer) -> Callable[[], None]:
     def before(_conn: Any, _cursor: Any, statement: str, _params: Any, context: Any, _many: bool) -> None:
         if not is_instrumentation_enabled():  # inside suppress_instrumentation()
             return
+        # Only as a child of a request or job span. Without a parent, each statement would be
+        # a one-span trace of its own: the idle worker's claim poll every second, the periodic
+        # enqueue, /readyz probes, pool pings. Thousands of orphan traces a day, no answers.
+        if not trace.get_current_span().is_recording():
+            return
         operation = _operation(statement)
         span = tracer.start_span(
             f"{operation} {database}".strip(),
@@ -217,20 +224,35 @@ def add_trace_context(_: Any, __: str, event_dict: MutableMapping[str, Any]) -> 
     return event_dict
 
 
+def _live_processors() -> list[Any]:
+    """The processor list structlog is configured with: the very list object, not a copy.
+
+    configure_logging sets `cache_logger_on_first_use=True`, so a logger that has logged once
+    keeps a reference to this list. `structlog.configure(processors=new_list)` would leave every
+    such logger (the module-level `log = structlog.get_logger()` ones, as soon as they log
+    before tracing is set up) on the old list without trace ids. Editing the list in place
+    reaches them too."""
+    processors = structlog.get_config()["processors"]
+    if not isinstance(processors, list):  # configured with a tuple: make it a list once
+        processors = list(processors)
+        structlog.configure(processors=processors)
+    return processors
+
+
 def _install_log_processor() -> None:
-    processors = list(structlog.get_config()["processors"])
+    processors = _live_processors()
     if add_trace_context in processors:
         return
     # Right after merge_contextvars when present, so the ids sit with request_id; else first.
     names = [getattr(p, "__name__", "") for p in processors]
     at = names.index("merge_contextvars") + 1 if "merge_contextvars" in names else 0
     processors.insert(at, add_trace_context)
-    structlog.configure(processors=processors)
 
 
 def _remove_log_processor() -> None:
-    processors = [p for p in structlog.get_config()["processors"] if p is not add_trace_context]
-    structlog.configure(processors=processors)
+    processors = _live_processors()
+    while add_trace_context in processors:
+        processors.remove(add_trace_context)
 
 
 # ---------------------------------------------------------------- jobs

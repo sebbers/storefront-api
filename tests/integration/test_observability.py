@@ -2,6 +2,7 @@
 and job spans (in one trace) plus trace ids on log lines when it is set. Spans go to an
 in-memory exporter here."""
 
+import json
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -24,6 +25,7 @@ from app.config import Settings, get_settings
 from app.db import get_engine, new_session
 from app.jobs import queue, worker
 from app.jobs.registry import handler
+from app.log import configure_logging
 from app.main import create_app
 
 
@@ -151,7 +153,13 @@ def test_request_span_with_sql_children(exporter: InMemorySpanExporter) -> None:
 
 
 def test_sql_errors_mark_the_span(exporter: InMemorySpanExporter) -> None:
-    with new_session() as s, pytest.raises(Exception, match="no_such_table"):
+    tracing = observability.current()
+    assert tracing is not None
+    with (
+        tracing.tracer.start_as_current_span("work"),
+        new_session() as s,
+        pytest.raises(Exception, match="no_such_table"),
+    ):
         s.execute(text("SELECT * FROM no_such_table"))
     failed = [
         x
@@ -288,3 +296,82 @@ def test_worker_without_tracing_runs_jobs_normally(committed_db: None) -> None:
     assert worker.run_one("w-test", SystemClock())
     with new_session() as s:
         assert s.execute(text("SELECT status FROM jobs WHERE id = :id"), {"id": job_id}).scalar_one() == "succeeded"
+
+
+# ---------------------------------------------------------------- no orphan traces
+
+
+def test_sql_outside_any_span_is_not_traced(exporter: InMemorySpanExporter) -> None:
+    with new_session() as s:
+        s.execute(text("SELECT 1"))
+    assert exporter.get_finished_spans() == ()
+    tracing = observability.current()
+    assert tracing is not None
+    with tracing.tracer.start_as_current_span("work"), new_session() as s:
+        s.execute(text("SELECT 1"))
+    assert len(by_name(exporter.get_finished_spans(), "SELECT")) == 1
+
+
+def test_idle_worker_poll_and_periodic_enqueue_make_no_traces(
+    committed_db: None, exporter: InMemorySpanExporter
+) -> None:
+    """Regression: every claim poll (once a second on an idle worker) and every periodic
+    enqueue (every 15 s) was a parentless one-span trace."""
+    clock = SystemClock()
+    assert not worker.run_one("w-idle", clock)
+    worker.enqueue_periodic(clock)
+    assert exporter.get_finished_spans() == ()
+
+
+def test_readyz_probe_makes_no_traces(exporter: InMemorySpanExporter) -> None:
+    """The server span is excluded for /readyz; its SQL must not become orphan traces either."""
+    with TestClient(create_app()) as c:
+        assert c.get("/readyz").status_code == 200
+    assert exporter.get_finished_spans() == ()
+
+
+# ---------------------------------------------------------------- logs from cached loggers
+
+
+@pytest.fixture
+def json_logging() -> Iterator[None]:
+    saved = structlog.get_config()
+    configure_logging("INFO", json=True)
+    try:
+        yield
+    finally:
+        structlog.configure(
+            processors=saved["processors"],
+            wrapper_class=saved["wrapper_class"],
+            cache_logger_on_first_use=saved["cache_logger_on_first_use"],
+        )
+
+
+def test_logger_used_before_setup_still_gets_trace_ids(
+    committed_db: None, json_logging: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression: loggers are cached on first use, so a module-level logger that logged before
+    setup_tracing kept the processor list without add_trace_context. Here the worker's own
+    module logger (a fresh one, as at process start) logs first, then runs a job under tracing."""
+    log = structlog.get_logger()
+    monkeypatch.setattr(worker, "log", log)
+    log.info("worker.started")  # caches the logger's processor chain, before tracing exists
+    exp = InMemorySpanExporter()
+    tracing = observability.setup_tracing(
+        get_settings(), service_name="storefront-worker", engine=get_engine(), exporter=exp, set_global=False
+    )
+    assert tracing is not None
+    try:
+        _enqueue("test_observability_ok")
+        assert worker.run_one("w-test", SystemClock())
+    finally:
+        tracing.shutdown()
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    succeeded = [line for line in lines if line["event"] == "job.succeeded"]
+    assert len(succeeded) == 1
+    span = by_name(exp.get_finished_spans(), "job ")[0]
+    assert span.context is not None
+    assert succeeded[0]["trace_id"] == format(span.context.trace_id, "032x")
+    assert succeeded[0]["span_id"] == format(span.context.span_id, "016x")
+    started = [line for line in lines if line["event"] == "worker.started"]
+    assert started and "trace_id" not in started[0]
