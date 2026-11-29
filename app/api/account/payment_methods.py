@@ -70,7 +70,8 @@ def add_payment_method(
     body: PaymentMethodIn, db: DB, user: User, provider: ProviderDep, clock: ClockDep
 ) -> PaymentMethodOut:
     """Save the card the browser confirmed. The first card becomes the default. 409
-    `payment_method_taken` if it belongs to another account."""
+    `payment_method_taken` if another account saved it; 422 `payment_method_not_yours` if the
+    provider says it isn't attached to your customer (it didn't come from your SetupIntent)."""
     return _out(service.add(db, provider, user.id, body.provider_payment_method_id, now=clock.now()))
 
 

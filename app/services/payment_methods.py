@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from app import audit
 from app.errors import AppError, Conflict, NotFound
-from app.payments.provider import PaymentProvider, ProviderError, SetupIntent
+from app.jobs.queue import enqueue
+from app.payments.provider import CardDetails, PaymentProvider, ProviderError, SetupIntent
 from app.repositories import payment_methods as repo
 from app.repositories import subscriptions as subs_repo
 from app.repositories.payment_methods import PaymentMethod
@@ -54,6 +55,31 @@ def create_setup_intent(session: Session, provider: PaymentProvider, user_id: in
         raise _provider_error(exc) from exc
 
 
+_NOT_REPORTED = object()
+
+
+def _check_owner(session: Session, user_id: int, card: CardDetails) -> None:
+    """The card must be attached to this user's provider customer (it went through a
+    SetupIntent we made for them); otherwise off-session renewals on it fail, and it may be
+    someone else's card. A card the provider reports as attached to another customer, or to
+    none, is refused. Providers whose CardDetails don't carry `customer_id` yet can't be
+    checked; that is logged (see the payments provider protocol)."""
+    owner = getattr(card, "customer_id", _NOT_REPORTED)
+    if owner is _NOT_REPORTED:
+        log.warning("payment_method.owner_unchecked", user_id=user_id, provider_payment_method_id=card.id)
+        return
+    _, _, customer_id = repo.customer(session, user_id)
+    session.commit()
+    if not customer_id or owner != customer_id:
+        log.warning("payment_method.wrong_customer", user_id=user_id, provider_payment_method_id=card.id)
+        raise AppError(
+            "payment_method_not_yours",
+            "This payment method wasn't set up for your account",
+            field="provider_payment_method_id",
+            status=422,
+        )
+
+
 def add(
     session: Session, provider: PaymentProvider, user_id: int, provider_payment_method_id: str, *, now: datetime
 ) -> PaymentMethod:
@@ -63,6 +89,7 @@ def add(
         card = provider.get_payment_method(provider_payment_method_id)
     except ProviderError as exc:
         raise _provider_error(exc) from exc
+    _check_owner(session, user_id, card)
     repo.lock_user(session, user_id)
     existing = repo.by_provider_id(session, card.id)
     if existing is not None and existing.user_id != user_id:
@@ -128,10 +155,18 @@ def set_default(session: Session, user_id: int, payment_method_id: int) -> Payme
     return updated
 
 
+DETACH_JOB = "payment_method_detach"
+
+
 def remove(session: Session, provider: PaymentProvider, user_id: int, payment_method_id: int, *, now: datetime) -> None:
-    """Detach a card. Live subscriptions on it move to another card (the default, or the
+    """Remove a card. Live subscriptions on it move to another card (the default, or the
     newest other one); with no other card, 409 `payment_method_in_use`. If it was the default,
-    another card becomes the default."""
+    another card becomes the default.
+
+    The check and the removal happen in ONE transaction under the user's lock, so two removals
+    at once serialise: the second sees the first card already gone, and can't leave a live
+    subscription without a card. The provider detach runs after the commit (never inside a
+    transaction); if it fails, a job retries it (the card is already unusable here)."""
     repo.lock_user(session, user_id)
     pm = repo.get_for_user(session, payment_method_id, user_id)
     if pm is None:
@@ -143,14 +178,6 @@ def remove(session: Session, provider: PaymentProvider, user_id: int, payment_me
             "payment_method_in_use",
             "A subscription is charged to this card: add another card before removing it",
         )
-    session.commit()
-    try:
-        provider.detach_payment_method(pm.provider_payment_method_id)
-    except ProviderError as exc:
-        raise _provider_error(exc) from exc
-
-    repo.lock_user(session, user_id)
-    others = [m for m in repo.list_for_user(session, user_id) if m.id != pm.id]
     replacement = next((m for m in others if m.is_default), others[0] if others else None)
     repo.detach(session, pm.id, now=now)
     moved = 0
@@ -173,3 +200,22 @@ def remove(session: Session, provider: PaymentProvider, user_id: int, payment_me
     )
     session.commit()
     log.info("payment_method.removed", user_id=user_id, payment_method_id=pm.id, subscriptions_moved=moved)
+
+    try:
+        provider.detach_payment_method(pm.provider_payment_method_id)
+    except ProviderError as exc:
+        log.warning("payment_method.detach_deferred", payment_method_id=pm.id, code=exc.code)
+        enqueue(session, DETACH_JOB, {"payment_method_id": pm.id}, dedupe_key=f"{DETACH_JOB}:{pm.id}:{now.isoformat()}")
+        session.commit()
+
+
+def detach_at_provider(session: Session, provider: PaymentProvider, payment_method_id: int) -> bool:
+    """The payment_method_detach job: retry a provider detach that failed during removal.
+    Does nothing if the card was added back meanwhile. Raises ProviderError so the queue
+    retries. Returns True if it called the provider."""
+    pm = repo.get(session, payment_method_id)
+    session.commit()
+    if pm is None or pm.detached_at is None:
+        return False
+    provider.detach_payment_method(pm.provider_payment_method_id)
+    return True

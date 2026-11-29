@@ -9,7 +9,7 @@ from app.clock import Clock
 from app.events import on
 from app.jobs.registry import handler, periodic
 from app.payments import get_provider
-from app.services import renewals, subscriptions
+from app.services import payment_methods, renewals, subscriptions
 
 
 @on("order.paid")
@@ -46,3 +46,8 @@ def renew_subscription(session: Session, payload: dict[str, Any], clock: Clock) 
         period_end=datetime.fromisoformat(period_end) if period_end else None,
         retry_count=int(retry_count) if retry_count is not None else None,
     )
+
+
+@handler(payment_methods.DETACH_JOB)
+def detach_payment_method(session: Session, payload: dict[str, Any], clock: Clock) -> None:
+    payment_methods.detach_at_provider(session, get_provider(), int(payload["payment_method_id"]))
