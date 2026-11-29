@@ -22,7 +22,10 @@ def render(context: dict[str, Any]) -> tuple[str, str, str]:
     paragraphs = [
         f"Hi {name}," if name else "Hi,",
         f"Your usage invoice for {period} comes to {total} (order {number}), and we couldn't collect it. {reason}",
-        "Add or update a card in your account and we'll take care of the rest.",
+        # No automatic retry exists yet (no dunning schedule, no pay-invoice endpoint): the
+        # copy must not promise one. See docs/decisions/0005-usage-billing.md, known gaps.
+        "The invoice stays open until it's paid. Reply to this email and we'll help you settle it.",
+        "To avoid this next month, keep a valid card in your account.",
         f"Invoice details: {context.get('order_url', '')}",
     ]
     text, html = layout(subject, paragraphs, ("Update payment method", str(context.get("payment_methods_url", ""))))
