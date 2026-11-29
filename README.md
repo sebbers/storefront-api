@@ -15,7 +15,7 @@ The backend for Storefront: a store for digital products and subscriptions, buil
 
 Built with coding agents working from the spec, with me reviewing every change. The spec's correctness requirements (C1–C10) each have a test, and the concurrency tests race real parallel database connections. [docs/ROADMAP.md](docs/ROADMAP.md) still shows the original plan to hand-write the core; that plan was dropped.
 
-**Status:** Phase 0 (skeleton). Tooling, CI, config, logging and request IDs are in place; the database layer is next.
+**Status:** backend complete: catalog, accounts with GitHub sign-in, cart and Stripe checkout (with trials), license keys, refunds, a subscription renewal engine with dunning, discounts and redeem codes, sales tax, usage-based billing, a double-entry ledger with daily reconciliation, A/B experiments, admin operations, GraphQL, OpenTelemetry and Prometheus. 2,000+ tests, including the spec's correctness requirements C1–C10 with real concurrency tests.
 
 ## Run it locally
 
