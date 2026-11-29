@@ -108,6 +108,9 @@ def test_setup_intent_cancel_and_payment_method_customer() -> None:
     with pytest.raises(ProviderError):
         fake.cancel_setup_intent(done.id)
 
-    assert fake.get_payment_method("pm_card_visa").customer_id is None
+    unknown = FakeProvider().get_payment_method("pm_card_visa")  # no SetupIntent yet: owner unknown
+    assert not hasattr(unknown, "customer_id") and unknown.last4 == "4242"
+    assert unknown == FakeProvider().get_payment_method("pm_card_visa") and "owner unknown" in repr(unknown)
+    assert fake.get_payment_method("pm_card_visa").customer_id == "c"  # the newest SetupIntent's
     fake.payment_method_customers["pm_card_visa"] = "cus_other"
     assert fake.get_payment_method("pm_card_visa").customer_id == "cus_other"

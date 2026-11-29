@@ -1,5 +1,5 @@
-"""Payments (one row per provider PaymentIntent), the user's provider customer id, cards saved at
-checkout, and the webhook inbox. SQL only."""
+"""Payments (one row per provider PaymentIntent), off-session charge attempts, the user's
+provider customer id, cards saved at checkout, and the webhook inbox. SQL only."""
 
 import json
 from dataclasses import dataclass
@@ -24,11 +24,12 @@ class Payment:
     failure_code: str | None
     failure_message: str | None
     created_at: datetime
+    client_secret: str | None = None
 
 
 _COLUMNS = (
     "id, order_id, provider, provider_payment_id, amount_cents, currency, status,"
-    " failure_code, failure_message, created_at"
+    " failure_code, failure_message, created_at, client_secret"
 )
 
 
@@ -44,6 +45,7 @@ def _payment(r: Row[Any]) -> Payment:
         failure_code=r.failure_code,
         failure_message=r.failure_message,
         created_at=r.created_at,
+        client_secret=r.client_secret,
     )
 
 
@@ -151,6 +153,196 @@ def lock(session: Session, payment_id: int) -> Payment | None:
         text(f"SELECT {_COLUMNS} FROM payments WHERE id = :id FOR UPDATE"), {"id": payment_id}
     ).one_or_none()
     return _payment(row) if row is not None else None
+
+
+def set_client_secret(session: Session, payment_id: int, client_secret: str) -> None:
+    """Keep the client secret of an off-session charge that needs the customer (3D Secure)."""
+    session.execute(
+        text("UPDATE payments SET client_secret = :secret WHERE id = :id AND client_secret IS DISTINCT FROM :secret"),
+        {"secret": client_secret, "id": payment_id},
+    )
+
+
+@dataclass(frozen=True)
+class PendingAction:
+    """An unpaid order whose newest payment waits for the customer (3D Secure)."""
+
+    order_id: int
+    order_number: str
+    amount_cents: int
+    currency: str
+    client_secret: str
+    provider_payment_id: str
+
+
+def pending_actions(session: Session, order_ids: list[int]) -> dict[int, PendingAction]:
+    """For each unpaid order in `order_ids` whose NEWEST payment is requires_action with a
+    client secret: what the frontend needs to call stripe.confirmCardPayment."""
+    if not order_ids:
+        return {}
+    rows = session.execute(
+        text(
+            """
+            SELECT o.id AS order_id, o.number, o.total_cents, o.currency, p.client_secret, p.provider_payment_id
+              FROM orders o
+              JOIN LATERAL (SELECT status, client_secret, provider_payment_id FROM payments
+                             WHERE order_id = o.id ORDER BY id DESC LIMIT 1) p ON true
+             WHERE o.id = ANY(:ids) AND o.status IN ('pending', 'failed')
+               AND p.status = 'requires_action' AND p.client_secret IS NOT NULL
+            """
+        ),
+        {"ids": order_ids},
+    ).all()
+    return {
+        int(r.order_id): PendingAction(
+            int(r.order_id),
+            r.number,
+            int(r.total_cents),
+            str(r.currency).strip(),
+            r.client_secret,
+            r.provider_payment_id,
+        )
+        for r in rows
+    }
+
+
+# --- off-session charge attempts (charge_attempts) ---------------------------------------
+# Written and committed BEFORE the provider is called, so a crash between charging and
+# recording leaves a row naming the exact request (idempotency key, card, amount) to replay.
+
+
+@dataclass(frozen=True)
+class ChargeAttempt:
+    id: int
+    order_id: int
+    attempt: int
+    provider: str
+    provider_payment_method_id: str
+    amount_cents: int
+    currency: str
+    request_key: str | None
+    provider_payment_id: str | None
+    created_at: datetime
+    recorded_at: datetime | None
+
+
+_ATTEMPT_COLUMNS = (
+    "id, order_id, attempt, provider, provider_payment_method_id, amount_cents, currency, request_key,"
+    " provider_payment_id, created_at, recorded_at"
+)
+
+
+def _attempt(r: Row[Any]) -> ChargeAttempt:
+    return ChargeAttempt(
+        id=int(r.id),
+        order_id=int(r.order_id),
+        attempt=int(r.attempt),
+        provider=r.provider,
+        provider_payment_method_id=r.provider_payment_method_id,
+        amount_cents=int(r.amount_cents),
+        currency=str(r.currency).strip(),
+        request_key=r.request_key,
+        provider_payment_id=r.provider_payment_id,
+        created_at=r.created_at,
+        recorded_at=r.recorded_at,
+    )
+
+
+def insert_attempt(
+    session: Session,
+    *,
+    order_id: int,
+    attempt: int,
+    provider: str,
+    provider_payment_method_id: str,
+    amount_cents: int,
+    currency: str,
+    now: datetime,
+    request_key: str | None = None,
+) -> ChargeAttempt:
+    """A new attempt, or (with `request_key`) the attempt that key already made."""
+    new_id = session.execute(
+        text(
+            """
+            INSERT INTO charge_attempts (order_id, attempt, provider, provider_payment_method_id, amount_cents,
+                                         currency, request_key, created_at)
+            VALUES (:order_id, :attempt, :provider, :pm, :amount, :currency, :request_key, :now)
+            ON CONFLICT (order_id, request_key) DO NOTHING
+            RETURNING id
+            """
+        ),
+        {
+            "order_id": order_id,
+            "attempt": attempt,
+            "provider": provider,
+            "pm": provider_payment_method_id,
+            "amount": amount_cents,
+            "currency": currency,
+            "request_key": request_key,
+            "now": now,
+        },
+    ).scalar()
+    found = get_attempt(session, int(new_id)) if new_id is not None else None
+    if found is None and request_key is not None:
+        found = attempt_for_request(session, order_id, request_key)
+    assert found is not None
+    return found
+
+
+def latest_attempt(session: Session, order_id: int) -> ChargeAttempt | None:
+    row = session.execute(
+        text(f"SELECT {_ATTEMPT_COLUMNS} FROM charge_attempts WHERE order_id = :id ORDER BY id DESC LIMIT 1"),
+        {"id": order_id},
+    ).one_or_none()
+    return _attempt(row) if row is not None else None
+
+
+def attempt_for_request(session: Session, order_id: int, request_key: str) -> ChargeAttempt | None:
+    row = session.execute(
+        text(f"SELECT {_ATTEMPT_COLUMNS} FROM charge_attempts WHERE order_id = :id AND request_key = :key"),
+        {"id": order_id, "key": request_key},
+    ).one_or_none()
+    return _attempt(row) if row is not None else None
+
+
+def get_attempt(session: Session, attempt_id: int) -> ChargeAttempt | None:
+    row = session.execute(
+        text(f"SELECT {_ATTEMPT_COLUMNS} FROM charge_attempts WHERE id = :id"), {"id": attempt_id}
+    ).one_or_none()
+    return _attempt(row) if row is not None else None
+
+
+def attempt_for_intent(session: Session, provider: str, provider_payment_id: str) -> ChargeAttempt | None:
+    row = session.execute(
+        text(
+            f"SELECT {_ATTEMPT_COLUMNS} FROM charge_attempts WHERE provider = :provider AND provider_payment_id = :pid"
+            " ORDER BY id DESC LIMIT 1"
+        ),
+        {"provider": provider, "pid": provider_payment_id},
+    ).one_or_none()
+    return _attempt(row) if row is not None else None
+
+
+def record_attempt(
+    session: Session, attempt_id: int, *, order_id: int, provider_payment_id: str, now: datetime
+) -> bool:
+    """Tie the attempt to the provider's intent (once: the first id recorded wins). False if the
+    attempt is not this order's or already names another intent."""
+    return (
+        execute_count(
+            session,
+            text(
+                """
+                UPDATE charge_attempts
+                   SET provider_payment_id = :pid, recorded_at = coalesce(recorded_at, :now)
+                 WHERE id = :id AND order_id = :order_id
+                   AND (provider_payment_id IS NULL OR provider_payment_id = :pid)
+                """
+            ),
+            {"id": attempt_id, "order_id": order_id, "pid": provider_payment_id, "now": now},
+        )
+        == 1
+    )
 
 
 def set_customer_id(session: Session, user_id: int, customer_id: str) -> str:

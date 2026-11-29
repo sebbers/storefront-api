@@ -145,11 +145,18 @@ def test_retry_rerun_after_a_crash_and_a_card_switch_charges_the_new_card(
     )
     assert sub_row(db, sid).current_period_end == MAR_31
     keys = [k for (op, k) in fake._by_key if op == "charge"]
-    assert keys == [
-        f"order:{order.id}:charge",
-        f"order:{order.id}:charge:1:pm_card_declined",
-        f"order:{order.id}:charge:1:pm_card_visa",
+    rows = db.execute(
+        text("SELECT id, attempt, provider_payment_method_id FROM charge_attempts WHERE order_id = :o ORDER BY id"),
+        {"o": order.id},
+    ).all()
+    # The crashed retry on card A is replayed (same key, same card: no idempotency error) to
+    # learn it was declined; only then is card B charged, under a fresh attempt.
+    assert [(r.attempt, r.provider_payment_method_id) for r in rows] == [
+        (0, "pm_card_declined"),
+        (1, "pm_card_declined"),
+        (1, "pm_card_visa"),
     ]
+    assert keys == [f"order:{order.id}:attempt:{r.id}" for r in rows]
 
 
 def test_same_card_rerun_after_a_crash_reuses_the_key_and_charges_once(
@@ -167,10 +174,13 @@ def test_same_card_rerun_after_a_crash_reuses_the_key_and_charges_once(
     assert fake.count("charge") == 2  # the declined renewal + one retry, not two
 
 
-def test_old_3ds_intent_paid_after_a_retry_paid_the_period_is_flagged(db: Session, fake: StrictFakeProvider) -> None:
-    """requires_action leaves the first intent open; a retry on another card pays the period;
-    then the customer (or bank) completes the old intent. That second payment must be flagged
-    for review, and the period advanced only once."""
+def test_old_3ds_intent_is_canceled_before_a_retry_so_it_cannot_pay_the_period_again(
+    db: Session, fake: StrictFakeProvider
+) -> None:
+    """requires_action leaves the first intent open. Before a retry on another card charges,
+    the renewal asks the provider about it and cancels it, so the customer (or bank) can no
+    longer complete it on top of the retry. Were money to move on it anyway, the canceled
+    payment's success is flagged for a person, and the period advances only once."""
     user = make_user(db)
     three_ds = add_card(db, user, "pm_card_authentication_required")
     good = add_card(db, user, "pm_card_visa", default=False)
@@ -183,19 +193,22 @@ def test_old_3ds_intent_paid_after_a_retry_paid_the_period_is_flagged(db: Sessio
 
     service.change_payment_method(db, user, sid, good, now=FEB_28 + timedelta(hours=1))
     assert renewals.renew_subscription(db, fake, sid, now=FEB_28 + timedelta(hours=1), retry_count=0) == "renewed"
+    assert fake.get_payment_intent(old_id).status == "canceled"
+    assert ("cancel_payment_intent", {"id": old_id}) in fake.calls
+    old_status = db.execute(text("SELECT status FROM payments WHERE provider_payment_id = :p"), {"p": old_id})
+    assert old_status.scalar_one() == "canceled"
     assert db.execute(text("SELECT count(*) FROM audit_log WHERE action = 'payment.needs_review'")).scalar_one() == 0
 
     deliver_intent_event(db, "payment_intent.succeeded", old_id, order.id, 1000, FEB_28 + timedelta(hours=2))
     flagged = db.execute(text("SELECT entity_id, after FROM audit_log WHERE action = 'payment.needs_review'")).one()
-    assert flagged.after["reason"] == "second_payment_for_paid_order"
-    assert flagged.after["order_id"] == order.id
+    assert flagged.after["reason"] == "illegal_transition"
     old_payment = db.execute(text("SELECT id FROM payments WHERE provider_payment_id = :p"), {"p": old_id}).scalar()
     assert flagged.entity_id == old_payment
     assert sub_row(db, sid).current_period_end == MAR_31
     assert len([e for e in emails(db, "dunning")]) == 1
 
 
-def test_requires_action_dunning_email_does_not_promise_a_confirm_flow(db: Session, fake: StrictFakeProvider) -> None:
+def test_requires_action_dunning_email_asks_to_confirm_the_payment(db: Session, fake: StrictFakeProvider) -> None:
     from app.emails import load_template
 
     user = make_user(db)
@@ -205,4 +218,4 @@ def test_requires_action_dunning_email_does_not_promise_a_confirm_flow(db: Sessi
     renewals.renew_subscription(db, fake, sid, now=FEB_28)
     (mail,) = emails(db, "dunning")
     subject, body, _ = load_template("dunning")(mail.payload["context"])
-    assert "Confirm" not in subject and "Update your card" in body
+    assert subject.startswith("Confirm your payment") and "account page" in body

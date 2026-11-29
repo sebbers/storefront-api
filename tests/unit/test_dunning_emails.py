@@ -32,14 +32,32 @@ def test_dunning_declined() -> None:
     assert "Editor &lt;Pro&gt;" in html and "<Pro>" not in html
 
 
-def test_dunning_authentication_required_reads_like_a_decline() -> None:
-    """There's no page to complete 3DS for a renewal, so the email must not promise one: it
-    asks for another card, like a decline."""
+def test_dunning_authentication_required_asks_to_confirm_on_the_account_page() -> None:
+    """GET /account/subscriptions now exposes the pending 3DS payment's client secret, so the
+    email sends the customer there to confirm it."""
     subject, body, html = dunning("authentication_required")
-    assert subject == "Your payment for Editor <Pro> didn't go through"
-    assert "verification" in body and "Update your card" in body
-    assert "Confirm payment" not in body and "authenticate the payment" not in body
-    assert "Update card" in html
+    assert subject == "Confirm your payment for Editor <Pro>"
+    assert "confirm the $12.99 payment" in body and "account page" in body
+    assert "declined" not in body
+    assert "Confirm payment" in html and URL in html
+
+
+def test_comp_ended_invites_to_subscribe() -> None:
+    subject, body, html = load_template("comp_ended")(
+        {
+            "name": "Ada",
+            "product_name": "Editor <Pro>",
+            "ended_at": "2031-03-01T12:00:00+00:00",
+            "amount_cents": 1299,
+            "currency": "USD",
+            "interval": "month",
+            "url": "http://localhost:3000/products",
+        }
+    )
+    assert subject == "Your free Editor <Pro> access has ended"
+    assert "ended on March 1, 2031" in body and "Nothing was charged" in body
+    assert "subscribe for $12.99 a month" in body
+    assert "Subscribe" in html and "Editor &lt;Pro&gt;" in html
 
 
 def test_dunning_no_card() -> None:

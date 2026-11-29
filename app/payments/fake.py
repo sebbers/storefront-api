@@ -31,6 +31,31 @@ from app.payments.provider import (
     WebhookEvent,
 )
 
+
+class _OwnerUnknownCard(CardDetails):
+    """A card whose attachment the fake can't know (no SetupIntent was made): it carries no
+    `customer_id` attribute at all, like a provider that doesn't report owners, so callers that
+    check ownership with getattr(card, "customer_id", ...) treat it as unchecked rather than as
+    attached to nobody."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "customer_id":
+            raise AttributeError(name)
+        return super().__getattribute__(name)
+
+    def _key(self) -> tuple[str, str, str, int, int]:
+        return (self.id, self.brand, self.last4, self.exp_month, self.exp_year)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _OwnerUnknownCard) and self._key() == other._key()
+
+    def __hash__(self) -> int:
+        return hash(self._key())
+
+    def __repr__(self) -> str:
+        return f"CardDetails(id={self.id!r}, brand={self.brand!r}, last4={self.last4!r}, owner unknown)"
+
+
 CARDS = {
     "pm_card_visa": ("visa", "4242"),
     "pm_card_mastercard": ("mastercard", "4444"),
@@ -50,8 +75,12 @@ class FakeProvider:
     _amounts: dict[str, int] = field(default_factory=dict)
     _intents: dict[str, PaymentIntent] = field(default_factory=dict)
     _setup_intents: dict[str, str] = field(default_factory=dict)  # id -> status
-    # Which customer a card is attached to (CardDetails.customer_id); unknown cards: None.
+    # Which customer a card is attached to (CardDetails.customer_id). A card not listed here is
+    # attached to the customer of the newest SetupIntent (the browser confirms the SetupIntent
+    # it was just given, as in the add-a-card flow). Before any SetupIntent the fake knows
+    # nothing about attachments and reports no owner at all (see _OwnerUnknownCard).
     payment_method_customers: dict[str, str] = field(default_factory=dict)
+    _last_setup_customer: str | None = None
     fail_next: ProviderError | None = None  # raise this on the next money-moving call
 
     def _id(self, prefix: str) -> str:
@@ -105,12 +134,7 @@ class FakeProvider:
         idempotency_key: str,
         metadata: dict[str, str],
     ) -> ChargeResult:
-        self.calls.append(
-            (
-                "charge_off_session",
-                {"amount_cents": amount_cents, "pm": payment_method_id, "idempotency_key": idempotency_key},
-            )
-        )
+        self.calls.append(("charge_off_session", {"amount_cents": amount_cents, "pm": payment_method_id}))
 
         def make() -> ChargeResult:
             pid = self._id("pi")
@@ -200,6 +224,8 @@ class FakeProvider:
             self._setup_intents[sid] = "requires_payment_method"
             return SetupIntent(sid, f"{sid}_secret")
 
+        self._last_setup_customer = customer_id
+
         result: SetupIntent = self._once("setup_intent", idempotency_key, make)
         return result
 
@@ -222,9 +248,10 @@ class FakeProvider:
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
         self.calls.append(("get_payment_method", {"pm": payment_method_id}))
         brand, last4 = CARDS.get(payment_method_id, ("visa", "4242"))
-        return CardDetails(
-            payment_method_id, brand, last4, 12, 2030, customer_id=self.payment_method_customers.get(payment_method_id)
-        )
+        customer = self.payment_method_customers.get(payment_method_id, self._last_setup_customer)
+        if customer is None:
+            return _OwnerUnknownCard(payment_method_id, brand, last4, 12, 2030)
+        return CardDetails(payment_method_id, brand, last4, 12, 2030, customer_id=customer)
 
     def detach_payment_method(self, payment_method_id: str) -> None:
         self.calls.append(("detach_payment_method", {"pm": payment_method_id}))

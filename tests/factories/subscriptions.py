@@ -67,6 +67,8 @@ class ProcessingFakeProvider(StrictFakeProvider):
     def charge_off_session(self, **kwargs: Any) -> ChargeResult:
         result = super().charge_off_session(**kwargs)
         if kwargs["payment_method_id"] in self.processing_cards:
+            if self.get_payment_intent(result.id).status == "succeeded":  # not settled yet
+                self.set_intent_status(result.id, "processing")
             return ChargeResult(result.id, "processing")
         return result
 

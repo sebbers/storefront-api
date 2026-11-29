@@ -96,7 +96,7 @@ def card_to_save(
         elif candidate and stored.type == "payment_intent.succeeded":
             payment = payments_repo.find_by_provider_id(session, payment_provider, str(obj.get("id", "")))
             order_id = payment.order_id if payment is not None else _metadata_order_id(obj)
-            if order_id is not None and orders_repo.has_recurring_items(session, order_id):
+            if order_id is not None and _saves_card(session, order_id):
                 pm = candidate
     session.commit()
     return provider.get_payment_method(pm) if pm else None
@@ -143,12 +143,24 @@ def process(
     payments_repo.mark_event_processed(session, webhook_event_id, now=now, note=note)
 
 
-def _metadata_order_id(obj: dict[str, Any]) -> int | None:
-    raw = (obj.get("metadata") or {}).get("order_id")
+def _saves_card(session: Session, order_id: int) -> bool:
+    """Only a checkout with recurring lines saves the card it was paid with. A renewal or
+    invoice was charged off-session on a card that is already saved (and may no longer be the
+    customer's choice: it must not become their default again)."""
+    order = orders_repo.get(session, order_id)
+    return order is not None and order.kind == "checkout" and orders_repo.has_recurring_items(session, order_id)
+
+
+def _metadata_int(obj: dict[str, Any], key: str) -> int | None:
+    raw = (obj.get("metadata") or {}).get(key)
     try:
         return int(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _metadata_order_id(obj: dict[str, Any]) -> int | None:
+    return _metadata_int(obj, "order_id")
 
 
 def _event_created(stored: StoredEvent) -> int | None:
@@ -165,17 +177,30 @@ def _event_amount(obj: dict[str, Any]) -> int | None:
     return None
 
 
-def _locked_payment(session: Session, obj: dict[str, Any], *, provider: str) -> Payment | None:
+def _locked_payment(session: Session, obj: dict[str, Any], *, provider: str, now: datetime) -> Payment | None:
     """The payment row for this intent, locked. If checkout created the intent but crashed
     before storing the row, it is created here from the event (metadata.order_id), with the
-    amount the event reports; `_amount_mismatch` then compares it with the order."""
+    amount the event reports; `_amount_mismatch` then compares it with the order.
+
+    The same goes for an off-session charge (a renewal or usage invoice) whose worker died
+    between charging and recording: its metadata names the order and the charge attempt, so
+    the event is matched to both (the attempt records the intent id, and the next run of the
+    renewal or invoice sees the payment instead of charging again)."""
     intent_id = str(obj.get("id", ""))
+    attempt_id = _metadata_int(obj, "charge_attempt_id")
+    attempt = payments_repo.get_attempt(session, attempt_id) if attempt_id is not None else None
+    if attempt is not None and intent_id:
+        payments_repo.record_attempt(
+            session, attempt.id, order_id=attempt.order_id, provider_payment_id=intent_id, now=now
+        )
     payment = payments_repo.lock_by_provider_id(session, provider, intent_id)
     if payment is not None:
         return payment
     order_id = _metadata_order_id(obj)
     order = orders_repo.get(session, order_id) if order_id is not None else None
     amount = _event_amount(obj)
+    if amount is None and attempt is not None and order is not None and attempt.order_id == order.id:
+        amount = attempt.amount_cents
     if order is None or not intent_id or amount is None:
         return None
     payments_repo.insert(
@@ -231,10 +256,13 @@ def _apply_intent_event(
     card: CardDetails | None = None,
 ) -> str | None:
     """Apply one intent event. Returns a note for the webhook event when it was flagged."""
-    payment = _locked_payment(session, obj, provider=provider)
+    payment = _locked_payment(session, obj, provider=provider, now=now)
     if payment is None:
         log.warning("webhook.unknown_payment", intent_id=obj.get("id"))
         return None
+    secret = obj.get("client_secret")
+    if reported == "requires_action" and isinstance(secret, str) and secret:
+        payments_repo.set_client_secret(session, payment.id, secret)  # 3DS for an off-session charge
 
     current: PaymentStatus = payment.status  # type: ignore[assignment]
     created = _event_created(stored)
@@ -304,15 +332,17 @@ def _apply_intent_event(
                 reason="paid_after_cancel",
                 detail={"event_id": stored.event_id},
             )
-        if orders_repo.has_recurring_items(session, order.id):
+        if _saves_card(session, order.id):
             _save_card(session, obj, order=order, provider=provider, card=card)
         fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
     elif new_status == "failed":
         _move_order(session, order, "payment_failed", now=now)
     elif new_status == "canceled":
-        # The intent can never be paid now. A pending order is abandoned; a failed one stays
-        # failed (the diagram has no failed -> canceled arrow) and simply can't retry.
-        if order.status == "pending":
+        # The intent can never be paid now. A pending checkout is abandoned; a failed one stays
+        # failed (the diagram has no failed -> canceled arrow) and simply can't retry. A
+        # renewal or invoice order outlives its intents: the renewal job and the invoice
+        # retries cancel an abandoned 3DS intent before charging again, on the same order.
+        if order.status == "pending" and order.kind == "checkout":
             _move_order(session, order, "cancel", now=now)
     elif new_status in ("processing", "requires_action") and order.status == "failed":
         _move_order(session, order, "retry", now=now)

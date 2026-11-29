@@ -441,6 +441,47 @@ def has_event(session: Session, subscription_id: int, *, order_id: int, reason: 
     )
 
 
+def is_comp(session: Session, subscription_id: int) -> bool:
+    """Started by a `redemption` order (a redeem code or an admin grant: no card collected)
+    and never renewed by a charge since: a comp subscription
+    (docs/decisions/0008-comp-subscriptions.md)."""
+    return bool(
+        session.execute(
+            text(
+                """
+                SELECT EXISTS (
+                         SELECT 1 FROM subscription_events e JOIN orders o ON o.id = e.order_id
+                          WHERE e.subscription_id = :sid AND e.reason = 'started' AND o.kind = 'redemption')
+                   AND NOT EXISTS (
+                         SELECT 1 FROM orders r
+                          WHERE r.kind = 'renewal' AND r.subscription_id = :sid AND r.total_cents > 0
+                            AND r.status IN ('paid', 'partially_refunded', 'refunded'))
+                """
+            ),
+            {"sid": subscription_id},
+        ).scalar_one()
+    )
+
+
+def current_renewal_orders(session: Session, subscription_ids: list[int]) -> dict[int, int]:
+    """subscription id -> the id of its renewal order for the current period, if one exists."""
+    if not subscription_ids:
+        return {}
+    rows = session.execute(
+        text(
+            """
+            SELECT s.id AS sid, o.id AS oid
+              FROM subscriptions s
+              JOIN orders o ON o.kind = 'renewal' AND o.subscription_id = s.id
+                           AND o.period_start = s.current_period_end
+             WHERE s.id = ANY(:ids)
+            """
+        ),
+        {"ids": subscription_ids},
+    ).all()
+    return {int(r.sid): int(r.oid) for r in rows}
+
+
 def started_from_order(session: Session, *, order_id: int, product_id: int) -> int | None:
     """The subscription this order already started for this product, if any (idempotency of
     the order.paid subscriber)."""

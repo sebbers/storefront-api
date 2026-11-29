@@ -7,6 +7,26 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 
+def charge_attempt_key(order_id: int, attempt_id: int) -> str:
+    """The idempotency key of an off-session charge (renewal or usage invoice): one per
+    charge_attempts row, which is committed before the call and stores the card and amount.
+    Replaying an unrecorded attempt sends exactly the same request again, so it can neither
+    charge twice nor trip the provider's "same key, different parameters" error after the
+    customer switched cards."""
+    return f"order:{order_id}:attempt:{attempt_id}"
+
+
+def charge_metadata(order_id: int, order_number: str, attempt_id: int, **extra: int) -> dict[str, str]:
+    """What an off-session charge carries, so its webhooks can be matched to the order (and
+    the attempt) even when they arrive before we recorded the intent's id."""
+    return {
+        "order_id": str(order_id),
+        "order_number": order_number,
+        "charge_attempt_id": str(attempt_id),
+        **{k: str(v) for k, v in extra.items()},
+    }
+
+
 class InvalidSignature(Exception):
     pass
 
