@@ -151,3 +151,51 @@ def emails(db: Session, template: str) -> list[Any]:
             {"t": template},
         ).all()
     )
+
+
+# --- committed-data helpers for tests/concurrency (real transactions, no rollback fixture) ---
+
+
+def committed_order(fake: FakeProvider, *, price_id: int, quantity: int = 1, key: str | None = None) -> tuple[int, int]:
+    """A new user with a pending order for `price_id`, created through the real checkout
+    service and committed. Returns (order_id, webhook_event_id of its succeeded event)."""
+    from app.auth.sessions import CurrentUser
+    from app.db import new_session
+    from app.payments.provider import WebhookEvent
+    from app.repositories import carts as carts_repo
+    from app.schemas.common import Address
+    from app.services import checkout as checkout_service
+    from app.services import webhooks
+    from tests.factories import make_user
+
+    with new_session() as s:
+        user_id = make_user(s)
+        cart = carts_repo.get_or_create_user_cart(s, user_id)
+        carts_repo.add_item(s, cart.id, price_id, quantity)
+        s.commit()
+        user = CurrentUser(user_id, f"u{user_id}@example.com", "Buyer", "customer", True, 0)
+        result = checkout_service.create_checkout(
+            s, fake, user, idempotency_key=key or new_key(), address=Address(), now=datetime.now(UTC)
+        )
+        order = s.execute(
+            text(
+                "SELECT o.id, p.provider_payment_id, o.total_cents FROM orders o JOIN payments p ON p.order_id = o.id"
+                " WHERE o.number = :n"
+            ),
+            {"n": result.body["order_number"]},
+        ).one()
+        obj = {
+            "id": order.provider_payment_id,
+            "amount": int(order.total_cents),
+            "metadata": {"order_id": str(order.id)},
+        }
+        event_id = f"evt_{uuid.uuid4().hex[:12]}"
+        event = WebhookEvent(
+            event_id,
+            "payment_intent.succeeded",
+            obj,
+            {"id": event_id, "type": "payment_intent.succeeded", "data": {"object": obj}},
+        )
+        webhooks.receive(s, provider="stripe", event=event)
+        stored = s.execute(text("SELECT id FROM webhook_events WHERE event_id = :e"), {"e": event_id}).scalar_one()
+        return int(order.id), int(stored)
