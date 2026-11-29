@@ -39,7 +39,7 @@ class FakeProvider:
     name: str = "fake"
     calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     _by_key: dict[tuple[str, str], Any] = field(default_factory=dict)
-    _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
+    _ids: "itertools.count[int]" = field(default_factory=lambda: itertools.count(1))
     _refunded: dict[str, int] = field(default_factory=dict)
     _amounts: dict[str, int] = field(default_factory=dict)
     fail_next: ProviderError | None = None  # raise this on the next money-moving call
