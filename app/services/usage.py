@@ -22,10 +22,11 @@ A key repeated inside one batch is treated like a retry of its first occurrence.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
+from app import audit
 from app.domain.tiers import (
     Aggregation,
     Period,
@@ -36,6 +37,7 @@ from app.domain.tiers import (
     parse_tiers,
     period_containing,
     price_tiers,
+    tiers_to_json,
 )
 from app.errors import AppError, Conflict, NotFound
 from app.repositories import usage as repo
@@ -202,3 +204,143 @@ def current_usage(session: Session, user_id: int, *, now: datetime) -> UsageEsti
         quantity, amount = price_meter(meter, totals)
         estimates.append(MeterEstimate(meter, meter.aggregation, totals, quantity, amount))  # type: ignore[arg-type]
     return UsageEstimate(period, sum(e.amount.amount_cents for e in estimates), estimates)
+
+
+# ---------------------------------------------------------------- admin: meters
+#
+# Tiers are validated (app.domain.tiers.parse_tiers) and stored sorted. The key is immutable:
+# clients report usage by key, so renaming it would silently orphan their integration.
+# Changing tiers or aggregation applies to every event not yet invoiced: the invoice run
+# prices with the meter as it is at run time (docs/decisions/0005-usage-billing.md).
+
+
+def _meter_snapshot(m: Meter) -> dict[str, Any]:
+    return {
+        "product_id": m.product_id,
+        "key": m.key,
+        "name": m.name,
+        "unit": m.unit,
+        "aggregation": m.aggregation,
+        "tiers": m.tiers,
+        "active": m.active,
+    }
+
+
+def _valid_tiers(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    try:
+        return tiers_to_json(parse_tiers(raw))
+    except TierError as exc:
+        raise AppError(exc.code, exc.message, field="tiers", status=422) from exc
+
+
+def _check_product(session: Session, product_id: int) -> None:
+    if not repo.product_exists(session, product_id):
+        raise AppError("product_not_found", "Product not found", field="product_id", status=422)
+
+
+def get_meter(session: Session, meter_id: int) -> Meter:
+    meter = repo.get_meter(session, meter_id)
+    if meter is None:
+        raise NotFound("meter")
+    return meter
+
+
+def list_meters(
+    session: Session, *, active: bool | None, after_id: int | None, limit: int
+) -> tuple[list[Meter], int | None]:
+    rows = repo.list_meters(session, active=active, after_id=after_id, limit=limit + 1)
+    return rows[:limit], (rows[limit - 1].id if len(rows) > limit else None)
+
+
+def create_meter(
+    session: Session,
+    *,
+    product_id: int,
+    key: str,
+    name: str,
+    unit: str,
+    aggregation: str,
+    tiers: list[dict[str, Any]],
+    active: bool,
+    actor_id: int | None,
+) -> Meter:
+    stored_tiers = _valid_tiers(tiers)
+    _check_product(session, product_id)
+    meter_id = repo.insert_meter(
+        session,
+        product_id=product_id,
+        key=key,
+        name=name,
+        unit=unit,
+        aggregation=aggregation,
+        tiers=stored_tiers,
+        active=active,
+    )
+    if meter_id is None:
+        raise Conflict("meter_key_taken", f"A meter with key '{key}' already exists", field="key")
+    meter = get_meter(session, meter_id)
+    audit.record(
+        session,
+        action="meter.create",
+        entity_type="meter",
+        entity_id=meter.id,
+        actor_id=actor_id,
+        after=_meter_snapshot(meter),
+    )
+    session.commit()
+    return meter
+
+
+def update_meter(session: Session, meter_id: int, changes: dict[str, Any], *, actor_id: int | None) -> Meter:
+    """`changes` holds only the fields the admin sent."""
+    before = repo.get_meter(session, meter_id, for_update=True)
+    if before is None:
+        raise NotFound("meter")
+    if "key" in changes and changes["key"] != before.key:
+        raise AppError("meter_key_immutable", "A meter's key can't be changed", field="key", status=422)
+    product_id = changes.get("product_id") or before.product_id
+    if product_id != before.product_id:
+        _check_product(session, product_id)
+    tiers = _valid_tiers(changes["tiers"]) if changes.get("tiers") is not None else before.tiers
+    repo.update_meter(
+        session,
+        meter_id,
+        product_id=product_id,
+        name=changes.get("name") or before.name,
+        unit=changes.get("unit") or before.unit,
+        aggregation=changes.get("aggregation") or before.aggregation,
+        tiers=tiers,
+        active=before.active if changes.get("active") is None else bool(changes["active"]),
+    )
+    after = get_meter(session, meter_id)
+    if after != before:
+        audit.record(
+            session,
+            action="meter.update",
+            entity_type="meter",
+            entity_id=meter_id,
+            actor_id=actor_id,
+            before=_meter_snapshot(before),
+            after=_meter_snapshot(after),
+        )
+    session.commit()
+    return after
+
+
+def delete_meter(session: Session, meter_id: int, *, actor_id: int | None) -> None:
+    """Only a meter that never recorded usage; otherwise deactivate it (409 meter_in_use)."""
+    meter = repo.get_meter(session, meter_id, for_update=True)
+    if meter is None:
+        raise NotFound("meter")
+    if repo.meter_in_use(session, meter_id):
+        raise Conflict("meter_in_use", "This meter has recorded usage: deactivate it instead")
+    repo.delete_meter(session, meter_id)
+    audit.record(
+        session,
+        action="meter.delete",
+        entity_type="meter",
+        entity_id=meter_id,
+        actor_id=actor_id,
+        before=_meter_snapshot(meter),
+    )
+    session.commit()

@@ -46,7 +46,7 @@ from app.domain.money import Money
 from app.domain.pricing import price_lines
 from app.domain.tiers import Period, period_containing
 from app.emails import enqueue_email
-from app.errors import AppError
+from app.errors import AppError, NotFound
 from app.events import emit
 from app.jobs.queue import enqueue
 from app.payments.provider import ChargeResult, PaymentProvider, ProviderError
@@ -446,3 +446,55 @@ def schedule_previous_month(session: Session, *, now: datetime) -> int | None:
     hourly scheduler enqueue it once per month however often it fires."""
     period = period_containing(now).previous()
     return enqueue(session, "invoice_run", {"period": str(period)}, dedupe_key=f"invoice-run:{period}")
+
+
+# ---------------------------------------------------------------- admin
+
+
+def run_for_admin(
+    session: Session, provider: PaymentProvider, *, period: Period, now: datetime, actor_id: int | None
+) -> RunSummary:
+    """POST /admin/invoices/run: the same idempotent run, plus an audit row for who asked."""
+    ensure_period_over(period, now=now)
+    summary = run(session, provider, period=period, now=now)
+    audit.record(
+        session,
+        action="invoice.run",
+        entity_type="invoice_run",
+        entity_id=None,
+        actor_id=actor_id,
+        after=summary.as_dict(),
+    )
+    session.commit()
+    return summary
+
+
+def list_invoices(
+    session: Session, *, status: str | None, user_id: int | None, after_id: int | None, limit: int
+) -> tuple[list[repo.InvoiceSummary], int | None]:
+    rows = repo.list_invoices(session, status=status, user_id=user_id, after_id=after_id, limit=limit + 1)
+    return rows[:limit], (rows[limit - 1].invoice.id if len(rows) > limit else None)
+
+
+@dataclass(frozen=True)
+class InvoiceDetail:
+    summary: repo.InvoiceSummary
+    lines: list[repo.InvoiceLine]
+    events_count: int
+    order: Order | None
+    payments: list[payments_repo.Payment]
+
+
+def invoice_detail(session: Session, invoice_id: int) -> InvoiceDetail:
+    summary = repo.invoice_summary(session, invoice_id)
+    if summary is None:
+        raise NotFound("invoice")
+    order_id = summary.invoice.order_id
+    order = orders_repo.get(session, order_id) if order_id is not None else None
+    return InvoiceDetail(
+        summary=summary,
+        lines=repo.invoice_lines(session, invoice_id),
+        events_count=repo.invoice_events_count(session, invoice_id),
+        order=order,
+        payments=payments_repo.for_order(session, order_id) if order_id is not None else [],
+    )
