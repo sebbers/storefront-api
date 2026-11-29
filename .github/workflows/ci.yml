@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:19
+        image: postgres:17  # matches production (Fly Managed Postgres 17)
         env:
           POSTGRES_USER: storefront
           POSTGRES_PASSWORD: storefront

@@ -21,10 +21,11 @@ from app.config import get_settings
 def get_engine() -> Engine:
     # pool_pre_ping: a connection killed by Postgres or a network blip is replaced instead of
     # failing the next request. pool_size + max_overflow caps connections per process.
+    settings = get_settings()
     return create_engine(
-        get_settings().database_url,
-        pool_size=5,
-        max_overflow=10,
+        settings.database_url,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
         pool_pre_ping=True,
     )
 

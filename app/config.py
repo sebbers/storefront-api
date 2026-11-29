@@ -15,6 +15,10 @@ class Settings(BaseSettings):
 
     env: Literal["dev", "test", "prod"] = "dev"
     database_url: str = "postgresql+psycopg://localhost:5433/storefront_dev"
+    # Per process. Fly Managed Postgres (developer plan) allows 20 connections in total, shared
+    # by the API and the worker, so production sets these low (e.g. 4 + 2 per process).
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
     log_level: str = "INFO"
     log_json: bool = False  # JSON logs in prod; readable console logs everywhere else.
 
