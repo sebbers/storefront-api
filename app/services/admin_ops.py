@@ -280,6 +280,21 @@ def build_timeline(
     return [e[3] for e in entries]
 
 
+def timeline_object_ids(payments: list[repo.Row], refunds: list[repo.Row], audit_rows: list[repo.Row]) -> list[str]:
+    """The provider object ids whose webhook events belong on the order's timeline: its
+    PaymentIntents (payment_intent.*), its refunds (refund.created/updated/failed carry the
+    re_... id) and the charges a charge.refunded event was recorded against (the
+    payment.refund_reported audit row keeps the charge id). All of these are looked up through
+    webhook_events_object_id_idx."""
+    ids: list[str] = [p["provider_payment_id"] for p in payments]
+    ids += [r["provider_refund_id"] for r in refunds if r["provider_refund_id"]]
+    for a in audit_rows:
+        after = a["after"]
+        if a["action"] == "payment.refund_reported" and isinstance(after, dict) and after.get("charge_id"):
+            ids.append(str(after["charge_id"]))
+    return list(dict.fromkeys(ids))
+
+
 def get_order(session: Session, order_id: int) -> AdminOrderDetail:
     row = repo.order(session, order_id)
     if row is None:
@@ -287,7 +302,7 @@ def get_order(session: Session, order_id: int) -> AdminOrderDetail:
     payments = repo.order_payments(session, order_id)
     refunds = repo.order_refunds(session, order_id)
     audit_rows = repo.order_audit(session, order_id, [p["id"] for p in payments], [r["id"] for r in refunds])
-    webhook_rows = repo.webhook_events_for_objects(session, [p["provider_payment_id"] for p in payments])
+    webhook_rows = repo.webhook_events_for_objects(session, timeline_object_ids(payments, refunds, audit_rows))
     summary = _order_summary(row)
     return AdminOrderDetail(
         **summary.model_dump(),
@@ -385,10 +400,15 @@ def grant_product(
 ) -> AdminOrderDetail:
     """Give a customer a product: a 0-total `redemption` order with an order_items snapshot,
     paid and fulfilled in one transaction (license keys, downloads, and, for a recurring
-    price, whatever the order.paid subscribers do). With an Idempotency-Key, a retried
-    request returns the same order instead of granting twice."""
+    price, the subscription an order.paid subscriber starts; a recurring grant that starts
+    none is refused). Only an active price of an active product can be granted. With an
+    Idempotency-Key, a retried request returns the same order instead of granting twice."""
     if idempotency_key is None:
-        order_id = _grant(session, user_id, price_id, actor_id=actor_id, now=now)
+        try:
+            order_id = _grant(session, user_id, price_id, actor_id=actor_id, now=now)
+        except BaseException:
+            session.rollback()
+            raise
         session.commit()
         return get_order(session, order_id)
 
@@ -406,7 +426,10 @@ def grant_product(
         return get_order(session, int(started.body["order_id"]))
     try:
         order_id = _grant(session, user_id, price_id, actor_id=actor_id, now=now)
-        idempotency.complete(session, started, 201, {"order_id": order_id})
+        if not idempotency.complete(session, started, 201, {"order_id": order_id}):
+            # Another request with this key took the row over (this one outlived its lease)
+            # and is granting too: roll this grant back so the key yields one order.
+            raise Conflict("request_in_progress", "A request with this Idempotency-Key is still in progress")
         session.commit()
     except BaseException:
         idempotency.abandon(session, started)
@@ -422,7 +445,10 @@ def _grant(session: Session, user_id: int, price_id: int, *, actor_id: int | Non
     price = repo.price_for_grant(session, price_id)
     if price is None:
         raise NotFound("price")
-    if price["kind"] == "recurring" and repo.has_live_subscription(session, user_id, price["product_id"]):
+    if not price["active"] or price["product_status"] != "active":
+        raise Conflict("price_inactive", "This price or its product is no longer on sale", field="price_id")
+    recurring = price["kind"] == "recurring"
+    if recurring and repo.has_live_subscription(session, user_id, price["product_id"]):
         raise Conflict(
             "subscription_exists", "This customer already has a live subscription to this product", field="price_id"
         )
@@ -445,6 +471,15 @@ def _grant(session: Session, user_id: int, price_id: int, *, actor_id: int | Non
         },
     )
     fulfilment.mark_order_paid(session, order, now=now, payment_id=None)
+    if recurring and not repo.has_live_subscription(session, user_id, price["product_id"]):
+        # The subscription comes from an order.paid subscriber (subscriptions track). Until one
+        # starts it, a recurring grant would be a paid order that delivers nothing, so refuse
+        # it; the caller's rollback undoes the order, audit row and receipt.
+        raise Conflict(
+            "recurring_grant_unsupported",
+            "Granting a subscription is not available yet: nothing would start it",
+            field="price_id",
+        )
     log.info("admin.grant", user_id=user_id, price_id=price_id, order_id=order_id)
     return order_id
 
@@ -525,11 +560,28 @@ def list_jobs(
     return _page(rows, n, AdminJob.model_validate, lambda r: encode_cursor(tag, None, r["id"]))
 
 
+REDACTED = "[redacted]"
+# Context keys of an email that can carry a bearer secret: reset-password and verify-email
+# links embed the plaintext token, which only the recipient may see.
+_SECRET_CONTEXT_KEYS = frozenset({"url", "token", "link"})
+
+
+def redact_job_payload(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """The payload an admin may see. Admins (and the admin MCP token) can read every job, and
+    reads are not audited, so a send_email job's links (which carry reset and verification
+    tokens) are replaced. Every template's url is redacted, not only the token-bearing ones,
+    so a new template can't leak by being left off a list."""
+    if kind != "send_email" or not isinstance(payload.get("context"), dict):
+        return payload
+    context = {k: (REDACTED if k in _SECRET_CONTEXT_KEYS else v) for k, v in payload["context"].items()}
+    return {**payload, "context": context}
+
+
 def get_job(session: Session, job_id: int) -> AdminJobDetail:
     row = repo.job(session, job_id)
     if row is None:
         raise NotFound("job")
-    return AdminJobDetail.model_validate(row)
+    return AdminJobDetail.model_validate({**row, "payload": redact_job_payload(row["kind"], row["payload"])})
 
 
 def retry_job(session: Session, job_id: int, *, actor_id: int | None) -> AdminJobDetail:

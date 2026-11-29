@@ -7,6 +7,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.clock import FrozenClock, get_clock
+from tests.factories import make_user
+from tests.factories.auth import last_token, no_rate_limits  # noqa: F401  (fixture)
 from tests.factories.ops import T0, audit_rows, login_admin, make_job
 
 API = "/api/v1/admin"
@@ -111,3 +113,51 @@ def test_stats_empty_queue(client: TestClient, db: Session) -> None:
     s = client.get(f"{API}/jobs/stats").json()
     assert s["total"] == 0 and s["by_kind"] == []
     assert s["oldest_queued_job_id"] is None and s["oldest_queued_age_seconds"] is None
+
+
+def test_reset_password_job_detail_does_not_leak_the_token(
+    client: TestClient,
+    db: Session,
+    no_rate_limits: None,  # noqa: F811
+) -> None:
+    """Any admin (or the admin MCP token) can read jobs, and reads are not audited, so the
+    plaintext reset token in a send_email job's link must never come back."""
+    make_user(db, email="victim@jobs-api.test", role="admin")
+    assert client.post("/api/v1/auth/forgot-password", json={"email": "victim@jobs-api.test"}).status_code == 200
+    token = last_token(db, "victim@jobs-api.test", "reset_password")
+    job = db.execute(
+        text("SELECT id FROM jobs WHERE kind = 'send_email' AND payload->>'template' = 'reset_password'")
+    ).scalar_one()
+    login_admin(client, db)
+
+    res = client.get(f"{API}/jobs/{job}")
+    assert res.status_code == 200, res.text
+    assert token not in res.text
+    context = res.json()["payload"]["context"]
+    assert context["url"] == "[redacted]"
+    assert res.json()["payload"]["to"] == "victim@jobs-api.test"
+
+    # The same payload through retry (which returns the detail) stays redacted.
+    db.execute(text("UPDATE jobs SET status = 'dead' WHERE id = :id"), {"id": job})
+    retried = client.post(f"{API}/jobs/{job}/retry")
+    assert retried.status_code == 200 and token not in retried.text
+    # The row itself is untouched: the worker still sends the real link.
+    stored = db.execute(text("SELECT payload FROM jobs WHERE id = :id"), {"id": job}).scalar_one()
+    assert token in stored["context"]["url"]
+
+
+def test_detail_redacts_every_email_link_but_keeps_other_fields(client: TestClient, db: Session) -> None:
+    job = make_job(
+        db,
+        kind="send_email",
+        payload={
+            "to": "a@b.test",
+            "template": "verify_email",
+            "context": {"url": "https://app/verify-email/secret-token", "name": "Ann", "token": "t"},
+        },
+    )
+    other = make_job(db, kind="process_webhook", payload={"webhook_event_id": 7, "url": "kept"})
+    login_admin(client, db)
+    payload = client.get(f"{API}/jobs/{job}").json()["payload"]
+    assert payload["context"] == {"url": "[redacted]", "name": "Ann", "token": "[redacted]"}
+    assert client.get(f"{API}/jobs/{other}").json()["payload"] == {"webhook_event_id": 7, "url": "kept"}

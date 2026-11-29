@@ -234,7 +234,10 @@ class AdminJob(BaseModel):
 
 
 class AdminJobDetail(AdminJob):
-    payload: dict[str, JsonValue]
+    payload: dict[str, JsonValue] = Field(
+        description="The job's payload. Secrets are redacted: a send_email job's context url/token/link is"
+        " '[redacted]', since reset and verification links carry a bearer token"
+    )
 
 
 class JobStatusCounts(BaseModel):
