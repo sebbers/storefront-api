@@ -120,3 +120,21 @@ def test_openapi_operation_ids(client: TestClient) -> None:
     assert paths["/api/v1/events"]["post"]["tags"] == ["analytics"]
     get = paths["/api/v1/experiments/{key}/assignment"]["get"]
     assert (get["operationId"], get["tags"]) == ("getExperimentAssignment", ["experiments"])
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="app/ratelimit.py (foundation) keys on the first X-Forwarded-For entry, which the client controls, "
+    "so a new spoofed value per request gets a fresh bucket. Remove this marker once client_ip is fixed.",
+)
+def test_events_rate_limit_cannot_be_dodged_with_spoofed_forwarded_for(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
+    statuses = [
+        client.post(
+            "/api/v1/events", json={"name": "page_view"}, headers={"X-Forwarded-For": f"203.0.113.{i % 250}, 10.0.0.1"}
+        ).status_code
+        for i in range(301)
+    ]
+    assert statuses[-1] == 429

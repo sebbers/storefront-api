@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.main import create_app
 from tests.factories import login, make_user
 from tests.factories.analytics import make_paid_order, make_refund, mount_admin_routers
 
@@ -81,3 +82,16 @@ def test_metrics_openapi(admin: TestClient) -> None:
     assert op["operationId"] == "adminGetMetrics"
     assert op["tags"] == ["admin", "analytics"]
     assert {p["name"] for p in op["parameters"]} == {"from", "to"}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="app/api/admin/__init__.py is missing (foundation path), so router discovery skips app/api/admin/ "
+    "and the running app has no admin experiments or metrics routes. Remove this marker once the file exists.",
+)
+def test_admin_analytics_routes_are_mounted_in_the_real_app() -> None:
+    """Against a fresh create_app(), without mount_admin_routers: what production serves."""
+    paths = create_app().openapi()["paths"]
+    assert "/api/v1/admin/metrics" in paths
+    assert "/api/v1/admin/experiments" in paths
+    assert "/api/v1/admin/experiments/{experiment_id}/results" in paths
