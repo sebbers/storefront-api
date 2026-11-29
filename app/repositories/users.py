@@ -187,15 +187,15 @@ def consume_auth_token(
     return ConsumedToken(row.id, row.user_id, row.purpose, str(row.new_email) if row.new_email else None)
 
 
-def invalidate_auth_tokens(session: Session, user_id: int, purpose: str, *, now: datetime) -> int:
-    """Burn every outstanding token of a purpose (e.g. other reset links after a reset)."""
+def invalidate_all_auth_tokens(session: Session, user_id: int, *, now: datetime) -> int:
+    """Burn every outstanding token of every purpose for this user. Called whenever the
+    account's credentials or address change hands (password reset or change, email change,
+    GitHub proving ownership of an unverified address): a link issued before that moment was
+    issued to whoever controlled the account *then*, and must not outlive the change."""
     return execute_count(
         session,
-        text(
-            "UPDATE auth_tokens SET used_at = :now"
-            " WHERE user_id = :uid AND purpose = :purpose AND used_at IS NULL AND expires_at > :now"
-        ),
-        {"uid": user_id, "purpose": purpose, "now": now},
+        text("UPDATE auth_tokens SET used_at = :now WHERE user_id = :uid AND used_at IS NULL"),
+        {"uid": user_id, "now": now},
     )
 
 

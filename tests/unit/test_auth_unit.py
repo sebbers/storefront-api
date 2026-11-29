@@ -120,3 +120,30 @@ def test_email_templates_escape_html() -> None:
 def test_email_templates_greet_without_a_name() -> None:
     _, text_body, _ = load_template("verify_email")({"url": "https://app.test/v/t", "name": ""})
     assert "Hi there" in text_body
+
+
+def test_change_email_notice_goes_to_old_address_without_a_token_link() -> None:
+    subject, text, html = load_template("change_email")(
+        {
+            "notice": True,
+            "name": "Bo",
+            "old_email": "bo@example.com",
+            "new_email": "bo.new@example.com",
+            "url": "http://localhost:3000/account",
+        }
+    )
+    assert subject == "Your Storefront email address was changed"
+    assert "bo@example.com" in text and "bo.new@example.com" in text
+    assert "http://localhost:3000/account" in text and "http://localhost:3000/account" in html
+    assert "/verify-email/" not in text
+
+
+def test_oauth_module_imports_without_httpx() -> None:
+    """Route discovery imports app.services.oauth; it must not need httpx at import time (it's
+    a dev-only dependency in pyproject.toml today)."""
+    import subprocess
+    import sys
+
+    code = "import sys; sys.modules['httpx'] = None; import app.services.oauth; import app.api.oauth"
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr

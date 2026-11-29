@@ -27,7 +27,6 @@ from datetime import datetime, timedelta
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
 
-import httpx
 from sqlalchemy.orm import Session
 
 from app.auth.sessions import revoke_all_for_user
@@ -110,6 +109,8 @@ class HttpGitHubClient:
         self.timeout = timeout
 
     def _api(self, path: str, access_token: str) -> Any:
+        import httpx  # lazily: route discovery imports this module, httpx is only needed here
+
         try:
             res = httpx.get(
                 f"{API_URL}{path}",
@@ -126,6 +127,8 @@ class HttpGitHubClient:
             raise OAuthError("oauth_failed", "Couldn't reach GitHub, try again", status=502) from exc
 
     def exchange_code(self, *, code: str, code_verifier: str, redirect_uri: str) -> str:
+        import httpx
+
         try:
             res = httpx.post(
                 TOKEN_URL,
@@ -283,6 +286,8 @@ def _resolve_user(session: Session, gh: GitHubUser, email: str | None, *, now: d
             # not own the address. GitHub just proved who does.
             repo.set_password_hash(session, user.id, None, now=now)
             revoke_all_for_user(session, user.id, now=now)
+            # ...and every link they may have requested, e.g. a change_email to their own inbox.
+            repo.invalidate_all_auth_tokens(session, user.id, now=now)
             repo.mark_email_verified(session, user.id, now=now)
         return user.id, False, True
 

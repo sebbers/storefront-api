@@ -130,7 +130,9 @@ def test_lockout_after_5_failures(client: TestClient, db: Session) -> None:
     rows = db.execute(
         text("SELECT count(*), bool_or(succeeded) FROM login_attempts WHERE email = 'bo@example.com'")
     ).one()
-    assert (rows[0], rows[1]) == (6, False)
+    assert (rows[0], rows[1]) == (5, False)  # the refused attempt is audited, not counted
+    audited = db.execute(text("SELECT count(*) FROM audit_log WHERE action = 'auth.login_locked'")).scalar_one()
+    assert audited == 1
 
 
 def test_lockout_lifts_after_window(client: TestClient, db: Session) -> None:

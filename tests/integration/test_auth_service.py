@@ -131,7 +131,11 @@ def test_lockout_after_5_failures(db: Session) -> None:
     with pytest.raises(AppError) as exc:
         auth.login(db, email="bo@example.com", password=PASSWORD, ctx=CTX, now=NOW)  # even the right one
     assert (exc.value.code, exc.value.status) == ("account_locked", 429)
-    assert len(attempts(db, "bo@example.com")) == 6  # the locked attempt is recorded too
+    # The refused attempt is recorded in the audit log, not as one more failure (which would
+    # keep sliding the lockout window).
+    assert len(attempts(db, "bo@example.com")) == 5
+    locked = db.execute(text("SELECT after FROM audit_log WHERE action = 'auth.login_locked'")).scalars().all()
+    assert [(a["email"], a["ip"]) for a in locked] == [("bo@example.com", "203.0.113.7")]
 
 
 def test_lockout_applies_to_unknown_emails_too(db: Session) -> None:

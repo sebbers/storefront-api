@@ -153,10 +153,17 @@ def logout(user: OptionalUser, db: DB, clock: ClockDep) -> Response:
     response_model=VerifyEmailOut,
     responses=errors(400, 409, 422),
 )
-def verify_email(body: VerifyEmailRequest, db: DB, clock: ClockDep) -> VerifyEmailOut:
+def verify_email(body: VerifyEmailRequest, user: OptionalUser, db: DB, clock: ClockDep) -> VerifyEmailOut:
     """Use a link from a verification or email-change email. 400 `token_invalid` if the token is
-    unknown, expired or already used."""
-    result = service.verify_email(db, token=body.token, now=clock.now())
+    unknown, expired or already used. Applying an email change signs out every other session
+    of that account (this one stays signed in if it belongs to the same account)."""
+    result = service.verify_email(
+        db,
+        token=body.token,
+        now=clock.now(),
+        current_user_id=user.id if user else None,
+        current_session_id=user.session_id if user else None,
+    )
     return VerifyEmailOut(status=result.status, email=result.email)
 
 
