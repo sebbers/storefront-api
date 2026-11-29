@@ -1,10 +1,14 @@
 """scripts/seed.py and scripts/create_admin.py against the test database (rolled back)."""
 
+from dataclasses import replace
+from datetime import UTC, datetime
+
 import pytest
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.auth.passwords import verify
+from app.auth.sessions import create_session, load_user
 from app.services import catalog as service
 from scripts import seed as seed_script
 from scripts.create_admin import create_or_promote
@@ -61,6 +65,42 @@ def test_seed_never_edits_an_existing_price(db: Session) -> None:
     assert [(r.amount_cents, r.active) for r in rows] == [(2900, False), (2900, True)]
 
 
+def test_seed_follows_an_edited_price_and_deactivates_the_old_one(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    seed_script.seed(db)
+    pid = db.execute(text("SELECT id FROM products WHERE slug = 'tidy-desk'")).scalar_one()
+    edited = [replace(p, prices=(seed_script.P(3900),)) if p.slug == "tidy-desk" else p for p in seed_script.PRODUCTS]
+    monkeypatch.setattr(seed_script, "PRODUCTS", edited)
+    summary = seed_script.seed(db)
+    assert (summary.prices_added, summary.prices_deactivated) == (1, 1)
+    rows = db.execute(
+        text("SELECT amount_cents, active FROM prices WHERE product_id = :p ORDER BY id"), {"p": pid}
+    ).all()
+    # The 2900 price is kept (it may be on old orders) but no longer offered.
+    assert [(r.amount_cents, r.active) for r in rows] == [(2900, False), (3900, True)]
+    detail = service.get_public_product(db, "tidy-desk")
+    assert [p.amount_cents for p in detail.prices] == [3900]
+    # Running the edited file again changes nothing.
+    again = seed_script.seed(db)
+    assert (again.prices_added, again.prices_deactivated) == (0, 0)
+
+
+def test_seed_deactivates_a_price_added_outside_the_file(db: Session) -> None:
+    seed_script.seed(db)
+    pid = db.execute(text("SELECT id FROM products WHERE slug = 'tidy-desk'")).scalar_one()
+    db.execute(
+        text(
+            "INSERT INTO prices (product_id, amount_cents, currency, kind, interval, interval_count, trial_days)"
+            " VALUES (:p, 100, 'USD', 'one_time', NULL, 1, 0)"
+        ),
+        {"p": pid},
+    )
+    assert seed_script.seed(db).prices_deactivated == 1
+    active = db.execute(
+        text("SELECT amount_cents FROM prices WHERE product_id = :p AND active ORDER BY id"), {"p": pid}
+    ).scalars()
+    assert list(active) == [2900]
+
+
 def test_demo_license_keys_are_deterministic_and_distinct() -> None:
     a = seed_script.demo_license_key("tidy-desk", 0)
     assert a == seed_script.demo_license_key("tidy-desk", 0)
@@ -104,6 +144,33 @@ def test_create_admin_reset_password(db: Session) -> None:
     assert result.password_changed
     ph = db.execute(text("SELECT password_hash FROM users WHERE id = :id"), {"id": user_id}).scalar_one()
     assert verify(ph, "a brand new password")
+
+
+def test_create_admin_reset_password_signs_the_user_out_everywhere(db: Session) -> None:
+    now = datetime.now(UTC)
+    user_id = make_user(db, email="compromised@example.com", role="admin")
+    bystander = make_user(db, email="bystander@example.com", role="admin")
+    stolen = [create_session(db, user_id, now=now), create_session(db, user_id, now=now)]
+    other = create_session(db, bystander, now=now)
+
+    result = create_or_promote(
+        db, email="compromised@example.com", password="a brand new password", reset_password=True
+    )
+
+    assert result.sessions_revoked == 2
+    assert all(load_user(db, token, now=now) is None for token in stolen)
+    assert load_user(db, other, now=now) is not None
+    rows = [r for r in audit_rows(db, "user.password_reset_by_script") if r["entity_id"] == user_id]
+    assert len(rows) == 1 and rows[0]["after"] == {"sessions_revoked": 2}
+
+
+def test_create_admin_promote_without_reset_keeps_sessions(db: Session) -> None:
+    now = datetime.now(UTC)
+    user_id = make_user(db, email="keep-sessions@example.com")
+    token = create_session(db, user_id, now=now)
+    result = create_or_promote(db, email="keep-sessions@example.com", password=None)
+    assert result.promoted and result.sessions_revoked == 0
+    assert load_user(db, token, now=now) is not None
 
 
 @pytest.mark.parametrize(

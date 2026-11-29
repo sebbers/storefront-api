@@ -5,7 +5,9 @@ demo customers. Idempotent: run it as often as you like and the result is the sa
 
 - Categories and products are upserted by slug (name, description, status... follow this file).
 - Prices are immutable, so a price is only inserted when the product has no active price with
-  the same terms. Changing an amount here adds a new price; it never edits an old one.
+  the same terms. Changing an amount here adds a new price; it never edits an old one. Active
+  prices whose terms are no longer listed here are deactivated, so the public catalog offers
+  exactly the prices in this file.
 - Images are upserted by (product, position).
 - License keys are derived from the product slug, so reruns hit ON CONFLICT DO NOTHING; the
   pool is topped up to KEYS_PER_PRODUCT, never reassigned.
@@ -294,6 +296,7 @@ class SeedSummary:
     products: int = 0
     prices_added: int = 0
     images: int = 0
+    prices_deactivated: int = 0
     keys_added: int = 0
     customers_added: int = 0
 
@@ -349,7 +352,7 @@ def _ensure_price(session: Session, product_id: int, price: P) -> bool:
     exists = session.execute(
         text(
             "SELECT EXISTS (SELECT 1 FROM prices WHERE product_id = :pid AND active AND amount_cents = :amt"
-            " AND kind = :kind AND interval IS NOT DISTINCT FROM :interval AND interval_count = 1"
+            " AND kind = :kind AND interval IS NOT DISTINCT FROM :interval AND interval_count = 1 AND currency = 'USD'"
             " AND trial_days = :trial)"
         ),
         {
@@ -375,6 +378,29 @@ def _ensure_price(session: Session, product_id: int, price: P) -> bool:
     return True
 
 
+def _deactivate_undeclared_prices(session: Session, product_id: int, declared: tuple[P, ...]) -> int:
+    """Deactivate active prices whose terms this file no longer lists. Only `active` changes, which
+    the price immutability trigger allows."""
+    wanted = {(p.amount_cents, p.kind, p.interval, p.trial_days) for p in declared}
+    rows = session.execute(
+        text(
+            "SELECT id, amount_cents, kind, interval, interval_count, trial_days, currency FROM prices"
+            " WHERE product_id = :pid AND active ORDER BY id FOR UPDATE"
+        ),
+        {"pid": product_id},
+    ).all()
+    stale = [
+        int(r.id)
+        for r in rows
+        if r.interval_count != 1
+        or r.currency != "USD"
+        or (r.amount_cents, r.kind, r.interval, r.trial_days) not in wanted
+    ]
+    if stale:
+        session.execute(text("UPDATE prices SET active = false WHERE id = ANY(:ids) AND active"), {"ids": stale})
+    return len(stale)
+
+
 def _upsert_image(session: Session, product_id: int, p: Product, position: int) -> None:
     seed = p.slug if position == 0 else f"{p.slug}-{position + 1}"
     alt = p.alts[position] if position < len(p.alts) else f"{p.name}, screenshot {position + 1}"
@@ -398,6 +424,7 @@ def seed(session: Session) -> SeedSummary:
         product_id = _upsert_product(session, p, category_ids[p.category])
         summary.products += 1
         summary.prices_added += sum(_ensure_price(session, product_id, price) for price in p.prices)
+        summary.prices_deactivated += _deactivate_undeclared_prices(session, product_id, p.prices)
         for position in range(p.images):
             _upsert_image(session, product_id, p, position)
             summary.images += 1
@@ -428,8 +455,8 @@ def main(argv: list[str] | None = None) -> int:
     with transaction() as session:
         s = seed(session)
     print(
-        f"Seeded {s.categories} categories, {s.products} products ({s.images} images); added {s.prices_added} prices,"
-        f" {s.keys_added} license keys, {s.customers_added} customers."
+        f"Seeded {s.categories} categories, {s.products} products ({s.images} images); added {s.prices_added} prices"
+        f" (deactivated {s.prices_deactivated}), {s.keys_added} license keys, {s.customers_added} customers."
     )
     print(f"Demo customers: {', '.join(e for e, _ in CUSTOMERS)} / password {DEMO_PASSWORD!r}")
     return 0

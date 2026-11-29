@@ -5,20 +5,23 @@
     uv run python -m scripts.create_admin --email existing@example.com --password '...' --reset-password
 
 Passwords are hashed with argon2id (app.auth.passwords). Without --password on a new user,
-the password is read from the terminal. The change is written to the audit log with no actor
-(a system action).
+the password is read from the terminal. --reset-password also signs the user out everywhere:
+every live session is revoked, so someone already logged in with the old password is cut off.
+The change is written to the audit log with no actor (a system action).
 """
 
 import argparse
 import getpass
 import sys
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import audit
 from app.auth.passwords import hash_password
+from app.auth.sessions import revoke_all_for_user
 from app.db import transaction
 
 MIN_PASSWORD_LENGTH = 10
@@ -30,6 +33,7 @@ class AdminResult:
     created: bool
     promoted: bool
     password_changed: bool
+    sessions_revoked: int = 0
 
 
 def create_or_promote(
@@ -83,14 +87,23 @@ def create_or_promote(
             after={"role": "admin"},
         )
     changed = False
+    revoked = 0
     if reset_password and password is not None:
         session.execute(
             text("UPDATE users SET password_hash = :ph, updated_at = now() WHERE id = :id"),
             {"id": user_id, "ph": hash_password(password)},
         )
-        audit.record(session, action="user.password_reset_by_script", entity_type="user", entity_id=user_id)
+        # A reset is often done because the account may be compromised: end every session.
+        revoked = revoke_all_for_user(session, user_id, now=datetime.now(UTC))
+        audit.record(
+            session,
+            action="user.password_reset_by_script",
+            entity_type="user",
+            entity_id=user_id,
+            after={"sessions_revoked": revoked},
+        )
         changed = True
-    return AdminResult(user_id, created=False, promoted=promoted, password_changed=changed)
+    return AdminResult(user_id, created=False, promoted=promoted, password_changed=changed, sessions_revoked=revoked)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -121,7 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"{args.email} (id {result.user_id}) is already an admin")
     if result.password_changed:
-        print("Password updated")
+        print(f"Password updated; signed out of {result.sessions_revoked} session(s)")
     return 0
 
 
