@@ -93,6 +93,7 @@ def make_paid_order(
     product_id: int | None = None,
     quantity: int = 1,
     status: str | None = None,
+    kind: str = "checkout",
 ) -> int:
     """An order with one line for `total_cents` (no discount, no tax) and, when paid, a
     succeeded payment. paid_at=None makes a pending order."""
@@ -103,9 +104,9 @@ def make_paid_order(
         db.execute(
             text(
                 "INSERT INTO orders (user_id, kind, status, subtotal_cents, total_cents, paid_at)"
-                " VALUES (:u, 'checkout', :s, :t, :t, :p) RETURNING id"
+                " VALUES (:u, :k, :s, :t, :t, :p) RETURNING id"
             ),
-            {"u": user_id, "s": status, "t": total_cents, "p": paid_at},
+            {"u": user_id, "k": kind, "s": status, "t": total_cents, "p": paid_at},
         ).scalar_one()
     )
     unit, rem = divmod(total_cents, quantity)

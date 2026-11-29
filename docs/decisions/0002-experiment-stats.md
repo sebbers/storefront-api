@@ -13,7 +13,8 @@ control (the first variant) by a two-sided two-proportion z-test on conversion r
   records exposure.
 - **Conversion:** the visitor has an `order_paid` event at or after `assigned_at` and before
   `stopped_at`, matched by visitor id or by the user the visitor was linked to on login.
-  A visitor converts at most once, however many orders they place.
+  Each order is credited to a single exposure (see Identity below), and a visitor converts
+  at most once, however many orders they place.
 - **Revenue per visitor:** the sum of those orders' `total_cents` over all visitors in the
   variant (non-buyers count as zero), in whole cents, rounded half-up with integer arithmetic.
 
@@ -70,7 +71,17 @@ Checked against a textbook case (200/1000 vs 250/1000: z = 2.677, p = 0.0074, CI
   a t-test on it would be misleading at this volume. It is reported as a descriptive number.
 - **Identity.** A visitor is a cookie. The same person on two devices is two visitors, and
   can be in two variants; logging in links each visitor to the user but does not merge them.
-  Clearing cookies re-randomizes. Both dilute the measured effect toward zero.
+  Both exposures then match that user's orders through `user_id`, so each order is credited to
+  exactly one exposure before counting: the exposure with the same visitor id as the order,
+  else the user's earliest eligible exposure. Without that rule one order would be a
+  conversion in both arms, conversions would exceed buyers, and the arms would stop being
+  independent samples, which the z-test assumes. What remains is real, but smaller: the
+  person was still shown both variants, and the non-buying device stays in its arm as a
+  non-converting visitor, so cross-device users pull both rates down and blur the difference.
+  Clearing cookies re-randomizes, with the same effect. Neither is corrected for.
+- **What counts as a conversion.** Only `checkout` orders write an `order_paid` event.
+  Automatic renewals, invoices and 0-cent redemptions are not decisions made on the page under
+  test, and counting a renewal as a conversion would add noise to both arms.
 - **Attribution window.** Any paid order after assignment counts, for as long as the
   experiment runs. A visitor exposed on day 1 has more time to convert than one exposed on the
   last day; that is the same for every variant, so it biases rates down but not the

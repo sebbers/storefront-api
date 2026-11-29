@@ -57,20 +57,38 @@ def link_visitor(session: Session, *, visitor_id: str | None, user_id: int) -> N
     log.info("analytics.visitor_linked", user_id=user_id, assignments=assignments, events=events)
 
 
-def record_order_paid(session: Session, *, order_id: int, now: datetime) -> bool:
-    """Called inside the transaction that marks the order paid. Attaches the event to the visitor
-    the buyer was last seen as, so funnels and experiment conversions can find it; a buyer with
-    no tracked visits (API client, script) gets a per-user placeholder visitor id."""
+# Only orders a visitor chose to place on the site are conversions. Renewals and invoices are
+# charged automatically, and redemptions are 0-cent grants or reseller codes.
+CONVERSION_ORDER_KINDS = frozenset({"checkout"})
+
+
+def record_order_paid(session: Session, *, order_id: int) -> bool:
+    """Called inside the transaction that marks the order paid. Attaches the event to the
+    visitor the buyer started checkout from, so the funnel and experiment conversions can find
+    it; a buyer with no tracked checkout (API client, script) gets a per-user placeholder
+    visitor id, and experiments still credit them through user_id.
+
+    The event is stamped with the order's paid_at, which is also what makes a redelivery a
+    duplicate, so an order without paid_at (not paid in this transaction's view) records
+    nothing. Returns whether an event was written."""
     order = repo.get_order_for_event(session, order_id)
     if order is None:
         log.warning("analytics.order_paid_unknown_order", order_id=order_id)
         return False
-    visitor_id = repo.latest_visitor_for_user(session, order.user_id) or f"user-{order.user_id}"
+    if order.kind not in CONVERSION_ORDER_KINDS:
+        return False
+    if order.paid_at is None:
+        log.warning("analytics.order_paid_without_paid_at", order_id=order_id)
+        return False
+    visitor_id = (
+        repo.checkout_visitor_for_user(session, user_id=order.user_id, paid_at=order.paid_at) or f"user-{order.user_id}"
+    )
     return repo.insert_order_paid_event(
         session,
         visitor_id=visitor_id,
         user_id=order.user_id,
         order_id=order.id,
+        kind=order.kind,
         total_cents=order.total_cents,
-        occurred_at=order.paid_at or now,
+        paid_at=order.paid_at,
     )

@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app import events
 from app.handlers import analytics as handlers
 from app.services import analytics
+from app.services import experiments as experiments_service
 from tests.factories import make_user
 from tests.factories.analytics import make_assignment, make_event, make_experiment, make_paid_order
 
@@ -77,7 +78,7 @@ def test_login_without_visitor_is_a_no_op(db: Session) -> None:
     assert event_rows(db, VID)[0][1] is None
 
 
-def test_order_paid_records_event_on_latest_visitor(db: Session) -> None:
+def test_order_paid_records_event_on_checkout_visitor(db: Session) -> None:
     uid = make_user(db)
     make_event(db, "older-visitor-id-0000", "page_view", at=NOW - timedelta(days=2), user_id=uid)
     make_event(db, VID, "checkout_started", at=NOW - timedelta(minutes=5), user_id=uid)
@@ -90,7 +91,7 @@ def test_order_paid_records_event_on_latest_visitor(db: Session) -> None:
         text("SELECT visitor_id, user_id, properties, occurred_at FROM events WHERE name = 'order_paid'")
     ).one()
     assert (row.visitor_id, row.user_id, row.occurred_at) == (VID, uid, paid_at)
-    assert row.properties == {"order_id": order_id, "total_cents": 4900}
+    assert row.properties == {"order_id": order_id, "kind": "checkout", "total_cents": 4900}
 
 
 def test_order_paid_twice_records_once(db: Session) -> None:
@@ -105,18 +106,47 @@ def test_order_paid_twice_records_once(db: Session) -> None:
 def test_order_paid_without_visits_uses_placeholder_visitor(db: Session) -> None:
     uid = make_user(db)
     order_id = make_paid_order(db, uid, total_cents=1000, paid_at=NOW)
-    assert analytics.record_order_paid(db, order_id=order_id, now=NOW)
+    assert analytics.record_order_paid(db, order_id=order_id)
     assert event_rows(db, f"user-{uid}")[0][0] == "order_paid"
 
 
-def test_order_paid_falls_back_to_assignment_visitor(db: Session) -> None:
+def test_order_paid_ignores_old_or_non_checkout_visits(db: Session) -> None:
+    """Only a checkout_started in the week before payment names the visitor. Older activity,
+    and other event names, fall back to the placeholder (experiments still credit the order
+    through user_id)."""
     uid = make_user(db)
-    exp = make_experiment(db, status="running", started_at=NOW)
-    make_assignment(db, exp, VID, "control", at=NOW, user_id=uid)
+    make_event(db, VID, "checkout_started", at=NOW - timedelta(days=8), user_id=uid)
+    make_event(db, "page-viewer-0000000000", "page_view", at=NOW - timedelta(minutes=2), user_id=uid)
     order_id = make_paid_order(db, uid, total_cents=1000, paid_at=NOW)
-    analytics.record_order_paid(db, order_id=order_id, now=NOW)
-    assert event_rows(db, VID)[0][0] == "order_paid"
+    assert analytics.record_order_paid(db, order_id=order_id)
+    assert event_rows(db, f"user-{uid}")[0][0] == "order_paid"
+
+
+def test_order_paid_skips_renewals_invoices_and_redemptions(db: Session) -> None:
+    """An automatic renewal charge is not a decision made on the page under test: it must not
+    become a conversion, a funnel step or experiment revenue."""
+    uid = make_user(db)
+    exp = make_experiment(db, key="pricing_page", status="running", started_at=NOW - timedelta(days=1))
+    make_assignment(db, exp, VID, "control", at=NOW - timedelta(days=1), user_id=uid)
+    for kind in ("renewal", "invoice", "redemption"):
+        order_id = make_paid_order(db, uid, total_cents=1500, paid_at=NOW, kind=kind)
+        events.emit(db, "order.paid", order_id=order_id, user_id=uid)
+    assert db.execute(text("SELECT count(*) FROM events WHERE name = 'order_paid'")).scalar_one() == 0
+    _, stats = experiments_service.results(db, exp)
+    assert (stats[0].conversions, stats[0].revenue_cents) == (0, 0)
+
+    checkout = make_paid_order(db, uid, total_cents=1500, paid_at=NOW)
+    events.emit(db, "order.paid", order_id=checkout, user_id=uid)
+    _, stats = experiments_service.results(db, exp)
+    assert (stats[0].conversions, stats[0].revenue_cents) == (1, 1500)
+
+
+def test_order_paid_for_unpaid_order_records_nothing(db: Session) -> None:
+    uid = make_user(db)
+    order_id = make_paid_order(db, uid, total_cents=1000, paid_at=None)
+    assert not analytics.record_order_paid(db, order_id=order_id)
+    assert db.execute(text("SELECT count(*) FROM events WHERE name = 'order_paid'")).scalar_one() == 0
 
 
 def test_order_paid_unknown_order_is_ignored(db: Session) -> None:
-    assert not analytics.record_order_paid(db, order_id=999_999, now=NOW)
+    assert not analytics.record_order_paid(db, order_id=999_999)

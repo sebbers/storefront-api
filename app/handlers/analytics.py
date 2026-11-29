@@ -6,7 +6,6 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.clock import get_clock
 from app.events import on
 from app.services import analytics
 
@@ -18,4 +17,4 @@ def link_visitor_on_login(session: Session, *, user_id: int, visitor_id: str | N
 
 @on("order.paid")
 def record_order_paid(session: Session, *, order_id: int, **_: Any) -> None:
-    analytics.record_order_paid(session, order_id=order_id, now=get_clock().now())
+    analytics.record_order_paid(session, order_id=order_id)

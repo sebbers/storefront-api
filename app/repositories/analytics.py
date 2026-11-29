@@ -72,6 +72,7 @@ def link_visitor_to_user(session: Session, *, visitor_id: str, user_id: int) -> 
 class PaidOrder:
     id: int
     user_id: int
+    kind: str
     total_cents: int
     currency: str
     paid_at: datetime | None
@@ -79,36 +80,65 @@ class PaidOrder:
 
 def get_order_for_event(session: Session, order_id: int) -> PaidOrder | None:
     row = session.execute(
-        text("SELECT id, user_id, total_cents, currency, paid_at FROM orders WHERE id = :id"),
+        text("SELECT id, user_id, kind, total_cents, currency, paid_at FROM orders WHERE id = :id"),
         {"id": order_id},
     ).one_or_none()
-    return None if row is None else PaidOrder(row.id, row.user_id, row.total_cents, row.currency.strip(), row.paid_at)
+    if row is None:
+        return None
+    return PaidOrder(row.id, row.user_id, row.kind, row.total_cents, row.currency.strip(), row.paid_at)
 
 
-def latest_visitor_for_user(session: Session, user_id: int) -> str | None:
-    """The visitor id a user was most recently seen with: their newest event, else their newest
-    experiment assignment. Used to attach server-side events (order_paid) to a visitor."""
+# How far back from the payment to look for the buyer's checkout_started event.
+CHECKOUT_LOOKBACK = timedelta(days=7)
+
+
+def checkout_visitor_for_user(session: Session, *, user_id: int, paid_at: datetime) -> str | None:
+    """The visitor id the user started checkout from: their newest checkout_started event in
+    the week before the payment. Used to attach the server-side order_paid event to the same
+    visitor, so the funnel's last step lines up with the step before it.
+
+    This runs inside the transaction that marks the order paid, so it must stay cheap at a
+    million events. events has no index on user_id; filtering on (name, occurred_at) first
+    uses events_name_time_idx and only reads one week of checkout_started rows."""
     return session.execute(
         text(
             """
-            SELECT visitor_id FROM (
-                SELECT visitor_id, occurred_at AS at FROM events WHERE user_id = :uid
-                UNION ALL
-                SELECT visitor_id, assigned_at FROM experiment_assignments WHERE user_id = :uid
-            ) seen
-            ORDER BY at DESC
-            LIMIT 1
+            SELECT visitor_id
+              FROM events
+             WHERE name = 'checkout_started'
+               AND occurred_at >= :since
+               AND occurred_at <= :paid_at
+               AND user_id = :uid
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT 1
             """
         ),
-        {"uid": user_id},
+        {"uid": user_id, "since": paid_at - CHECKOUT_LOOKBACK, "paid_at": paid_at},
     ).scalar_one_or_none()
 
 
 def insert_order_paid_event(
-    session: Session, *, visitor_id: str, user_id: int, order_id: int, total_cents: int, occurred_at: datetime
+    session: Session,
+    *,
+    visitor_id: str,
+    user_id: int,
+    order_id: int,
+    kind: str,
+    total_cents: int,
+    paid_at: datetime,
 ) -> bool:
-    """Record order_paid once per order. A redelivered "order.paid" finds the existing row and
-    inserts nothing. Returns whether a row was inserted."""
+    """Record order_paid once per order. Returns whether a row was inserted.
+
+    There is no unique index to lean on (events has none on order_id), so two deliveries of
+    "order.paid" racing in separate transactions could both pass a NOT EXISTS check. A
+    transaction-scoped advisory lock keyed on the order serializes them: the second waits for
+    the first to commit, and its INSERT (a fresh READ COMMITTED snapshot) then sees the row.
+    The duplicate check matches on (name, occurred_at = paid_at), which events_name_time_idx
+    answers directly, instead of scanning every order_paid event."""
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended('analytics.order_paid:' || CAST(:oid AS text), 0))"),
+        {"oid": order_id},
+    )
     inserted = session.execute(
         text(
             """
@@ -116,7 +146,9 @@ def insert_order_paid_event(
             SELECT :vid, :uid, 'order_paid', CAST(:props AS jsonb), :at
              WHERE NOT EXISTS (
                 SELECT 1 FROM events
-                 WHERE name = 'order_paid' AND user_id = :uid AND properties->>'order_id' = :oid_text
+                 WHERE name = 'order_paid'
+                   AND occurred_at = :at
+                   AND properties->>'order_id' = :oid_text
              )
             RETURNING id
             """
@@ -124,9 +156,9 @@ def insert_order_paid_event(
         {
             "vid": visitor_id,
             "uid": user_id,
-            "props": json.dumps({"order_id": order_id, "total_cents": total_cents}),
+            "props": json.dumps({"order_id": order_id, "kind": kind, "total_cents": total_cents}),
             "oid_text": str(order_id),
-            "at": occurred_at,
+            "at": paid_at,
         },
     ).scalar_one_or_none()
     return inserted is not None
