@@ -8,9 +8,16 @@ dependencies = [
     "argon2-cffi>=25.1.0",
     "fastapi>=0.165.0",
     "httpx>=0.29.0",
+    "opentelemetry-api>=1.45.2",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2",
+    "opentelemetry-instrumentation>=0.66b2",
+    "opentelemetry-instrumentation-httpx>=0.66b2",
+    "opentelemetry-sdk>=1.45.2",
+    "prometheus-client>=0.26.0",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.3",
     "sqlalchemy>=2",
+    "strawberry-graphql[fastapi]>=0.341.3",
     "stripe>=17.1.0",
     "structlog>=26.1.0",
     "uvicorn[standard]>=0.54.0",
@@ -46,6 +53,11 @@ disallow_untyped_defs = true
 [[tool.mypy.overrides]]
 module = "app.domain.*"
 strict = true
+
+# strawberry's @strawberry.field is untyped for methods; the resolvers themselves are typed.
+[[tool.mypy.overrides]]
+module = "app.graphql.schema"
+disable_error_code = ["untyped-decorator"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
