@@ -19,6 +19,7 @@ from app.schemas.analytics import (
     ExperimentSeed,
     ExperimentStatus,
     ExperimentUpdate,
+    SampleRatio,
     VariantOut,
     VariantResult,
 )
@@ -163,8 +164,11 @@ def stop_experiment(experiment_id: int, db: DB, admin: Admin, clock: ClockDep) -
 )
 def get_results(experiment_id: int, db: DB, admin: Admin) -> ExperimentResults:
     """Per variant: visitors, conversions, conversion rate, revenue per visitor, and a
-    two-proportion z-test against the control with a 95% interval for the difference."""
+    two-proportion z-test against the control with a 95% interval for the difference. Also a
+    sample ratio mismatch check of the visitor split against the weights: when it fails, the
+    arms are not comparable (e.g. spoofed exposures pushed into one arm) and `warnings` says so."""
     experiment, stats = service.results(db, experiment_id)
+    srm = service.sample_ratio(stats)
     return ExperimentResults(
         experiment=to_schema(experiment),
         variants=[
@@ -193,5 +197,15 @@ def get_results(experiment_id: int, db: DB, admin: Admin) -> ExperimentResults:
             )
             for s in stats
         ],
+        sample_ratio=None
+        if srm is None
+        else SampleRatio(
+            expected_visitors=list(srm.expected),
+            chi_square=srm.chi_square,
+            degrees_of_freedom=srm.degrees_of_freedom,
+            p_value=srm.p_value,
+            mismatch=srm.mismatch,
+        ),
+        warnings=service.result_warnings(srm),
         method=service.METHOD,
     )

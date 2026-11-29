@@ -24,8 +24,9 @@ CURRENCY = "USD"
 METHOD = (
     "Conversion = an exposed visitor with an order_paid event at or after assignment and before the experiment "
     "stopped. Each variant is compared with the control by a two-sided two-proportion z-test (pooled standard "
-    "error) and a 95% Wald interval for the difference (unpooled). Not corrected for peeking or multiple "
-    "variants; see docs/decisions/0002-experiment-stats.md."
+    "error) and a 95% Wald interval for the difference (unpooled). The visitor split is checked against the "
+    "weights (chi-square, sample ratio mismatch below p = 0.001 is flagged). Not corrected for peeking or "
+    "multiple variants; see docs/decisions/0002-experiment-stats.md."
 )
 
 
@@ -281,8 +282,14 @@ def assign(
     A visitor already recorded keeps their stored variant (no write, no budget used). A new
     exposure first asks `allow_new_exposure` (the API's per-IP budget, which bounds how far a
     client minting a fresh visitor id per request can inflate the table); when it says no,
-    the visitor still gets the hash variant but is not counted. The refusal doesn't depend on
-    the variant, so it drops visitors from every arm alike."""
+    the visitor still gets the hash variant but is not counted. The API's budget also refuses
+    that visitor on every later request for the experiment: recording them when they came back
+    after the window would count only throttled visitors who return (returning happens after
+    seeing the variant) and would miss a purchase made on the first visit. With that, the
+    refusal depends only on the IP and arrival time, decided before the variant is shown, so
+    for ordinary traffic it removes visitors from every arm alike. It does not protect against
+    a client that picks its ids to land in one arm; the sample ratio check in the results
+    is the detector for that (docs/decisions/0002)."""
     experiment = repo.get_experiment_by_key(session, key)
     if experiment is None:
         raise NotFound("experiment")
@@ -346,6 +353,22 @@ def compute_results(variants: list[domain.Variant], counts: list[repo.VariantCou
             )
         )
     return out
+
+
+def sample_ratio(stats: list[VariantStats]) -> domain.SampleRatioCheck | None:
+    """Did the visitors split the way the weights say? Pure, on the computed stats."""
+    return domain.sample_ratio_check([s.visitors for s in stats], [s.weight for s in stats])
+
+
+def result_warnings(check: domain.SampleRatioCheck | None) -> list[str]:
+    """Experiment-level warnings for the results page."""
+    if check is None or not check.mismatch:
+        return []
+    return [
+        f"sample ratio mismatch (chi-square p = {check.p_value:.2g}): visitors did not split by the weights, so"
+        " the arms are not comparable and no comparison should be trusted until the cause is found (spoofed or"
+        " lost exposures, a broken assignment path)"
+    ]
 
 
 def results(session: Session, experiment_id: int) -> tuple[ExperimentRow, list[VariantStats]]:

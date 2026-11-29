@@ -139,9 +139,26 @@ class VariantResult(BaseModel):
     warnings: list[str]
 
 
+class SampleRatio(BaseModel):
+    """Sample ratio mismatch check: observed visitors per variant against the weights."""
+
+    expected_visitors: list[float] = Field(description="Per variant, in the order of `variants`")
+    chi_square: float
+    degrees_of_freedom: int
+    p_value: float
+    mismatch: bool = Field(
+        description="p < 0.001: the split doesn't match the weights, so the arms aren't comparable and no"
+        " `significant` result should be trusted"
+    )
+
+
 class ExperimentResults(BaseModel):
     experiment: Experiment
     variants: list[VariantResult]
+    sample_ratio: SampleRatio | None = Field(
+        description="Null until every variant expects at least 5 visitors (too few to test the split)"
+    )
+    warnings: list[str] = Field(description="Experiment-level warnings, e.g. a sample ratio mismatch")
     method: str
 
 

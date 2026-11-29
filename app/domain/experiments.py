@@ -217,6 +217,80 @@ def sample_warnings(visitors: int, conversions: int) -> list[str]:
     return warnings
 
 
+# ---------- Sample ratio mismatch ----------
+
+# Threshold for flagging a sample ratio mismatch. Stricter than 0.05 on purpose: the check runs
+# on every results load, and a false alarm on a healthy experiment would teach people to ignore
+# it. A real split problem (spoofed or lost exposures, a broken assignment path) shows up as a
+# chi-square far beyond this; see docs/decisions/0002-experiment-stats.md.
+SRM_ALPHA = 0.001
+# The chi-square approximation needs about 5 expected visitors in every arm.
+SRM_MIN_EXPECTED = 5
+
+
+def chi_square_survival(x: float, df: int) -> float:
+    """P(X >= x) for X ~ chi-square with `df` degrees of freedom, in closed form (no scipy).
+
+    Even df: exp(-x/2) * sum_{i < df/2} (x/2)^i / i!.
+    Odd df:  erfc(sqrt(x/2)) + sqrt(2x/pi) exp(-x/2) * sum_{j=1}^{(df-1)/2} x^(j-1) / (1*3*...*(2j-1)).
+    Both are exact for integer df, which is all a variant count can produce."""
+    if df < 1:
+        raise ValueError("df must be at least 1")
+    if x <= 0:
+        return 1.0
+    if df % 2 == 0:
+        term = 1.0
+        total = term
+        for i in range(1, df // 2):
+            term *= (x / 2) / i
+            total += term
+        return min(1.0, math.exp(-x / 2) * total)
+    tail = math.erfc(math.sqrt(x / 2))
+    if df == 1:
+        return tail
+    term = 1.0
+    series = term
+    for j in range(2, (df - 1) // 2 + 1):
+        term *= x / (2 * j - 1)
+        series += term
+    return min(1.0, tail + math.sqrt(2 * x / math.pi) * math.exp(-x / 2) * series)
+
+
+@dataclass(frozen=True)
+class SampleRatioCheck:
+    """Observed visitors per variant against the split the weights promise (Pearson chi-square
+    goodness of fit). `mismatch` means the arms are not the random samples the z-test assumes,
+    so no comparison should be trusted until the cause is found."""
+
+    expected: tuple[float, ...]
+    chi_square: float
+    degrees_of_freedom: int
+    p_value: float
+
+    @property
+    def mismatch(self) -> bool:
+        return self.p_value < SRM_ALPHA
+
+
+def sample_ratio_check(visitors: Sequence[int], weights: Sequence[int]) -> SampleRatioCheck | None:
+    """Chi-square test of the per-variant visitor counts against the weights. None when the test
+    can't say anything yet: fewer than SRM_MIN_EXPECTED expected visitors in some arm."""
+    if len(visitors) != len(weights) or len(weights) < 2:
+        raise ValueError("one visitor count per variant, at least two variants")
+    if any(n < 0 for n in visitors) or any(w <= 0 for w in weights):
+        raise ValueError("visitor counts must be >= 0 and weights > 0")
+    total = sum(visitors)
+    total_weight = sum(weights)
+    expected = tuple(total * w / total_weight for w in weights)
+    if min(expected) < SRM_MIN_EXPECTED:
+        return None
+    chi2 = sum((n - e) ** 2 / e for n, e in zip(visitors, expected, strict=True))
+    df = len(weights) - 1
+    return SampleRatioCheck(
+        expected=expected, chi_square=chi2, degrees_of_freedom=df, p_value=chi_square_survival(chi2, df)
+    )
+
+
 # ---------- Presets ----------
 
 PRICING_PAGE_KEY = "pricing_page"

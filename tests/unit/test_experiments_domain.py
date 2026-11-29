@@ -198,3 +198,86 @@ def test_sample_warnings() -> None:
     assert d.sample_warnings(5000, 300) == []
     assert d.sample_warnings(50, 300) == ["fewer than 100 visitors"]
     assert d.sample_warnings(5000, 3) == ["fewer than 10 conversions"]
+
+
+# ---------- Sample ratio mismatch ----------
+
+
+@pytest.mark.parametrize(
+    ("x", "df", "tail"),
+    [
+        # Textbook chi-square critical values: P(X >= x) for the given df.
+        (3.841459, 1, 0.05),
+        (10.827566, 1, 0.001),
+        (5.991465, 2, 0.05),
+        (7.814728, 3, 0.05),
+        (9.487729, 4, 0.05),
+        (11.070498, 5, 0.05),
+        (16.918978, 9, 0.05),
+        (27.877165, 9, 0.001),
+    ],
+)
+def test_chi_square_survival_matches_critical_values(x: float, df: int, tail: float) -> None:
+    assert d.chi_square_survival(x, df) == pytest.approx(tail, rel=1e-5)
+
+
+def test_chi_square_survival_edges() -> None:
+    assert d.chi_square_survival(0.0, 3) == 1.0
+    assert d.chi_square_survival(2.0, 2) == pytest.approx(math.exp(-1))  # df=2 is exp(-x/2)
+    assert d.chi_square_survival(500.0, 1) > 0  # erfc keeps precision far in the tail
+    with pytest.raises(ValueError):
+        d.chi_square_survival(1.0, 0)
+
+
+def test_sample_ratio_check_balanced_split_passes() -> None:
+    check = d.sample_ratio_check([5030, 4970], [50, 50])
+    assert check is not None
+    assert check.expected == (5000.0, 5000.0)
+    assert check.chi_square == pytest.approx(0.36)  # 2 * 30^2 / 5000
+    assert check.degrees_of_freedom == 1
+    assert not check.mismatch
+
+
+def test_sample_ratio_check_uses_the_weights() -> None:
+    # 70/30 split observed exactly as promised passes; observed 50/50 under 70/30 weights fails.
+    ok = d.sample_ratio_check([7000, 3000], [70, 30])
+    assert ok is not None and ok.chi_square == 0 and not ok.mismatch
+    bad = d.sample_ratio_check([5000, 5000], [70, 30])
+    assert bad is not None and bad.mismatch
+
+
+def test_sample_ratio_check_three_arms_hand_computed() -> None:
+    # expected 100 each; chi2 = (20^2 + 10^2 + 30^2) / 100 = 14, df = 2, tail = exp(-7)
+    check = d.sample_ratio_check([120, 110, 70], [1, 1, 1])
+    assert check is not None
+    assert check.chi_square == pytest.approx(14.0)
+    assert check.degrees_of_freedom == 2
+    assert check.p_value == pytest.approx(math.exp(-7))
+    assert check.mismatch
+
+
+def test_sample_ratio_check_needs_enough_visitors() -> None:
+    assert d.sample_ratio_check([0, 0], [50, 50]) is None
+    assert d.sample_ratio_check([9, 0], [50, 50]) is None  # expected 4.5 per arm
+    assert d.sample_ratio_check([10, 0], [50, 50]) is not None
+
+
+def test_sample_ratio_check_rejects_bad_input() -> None:
+    with pytest.raises(ValueError):
+        d.sample_ratio_check([1, 2, 3], [50, 50])
+    with pytest.raises(ValueError):
+        d.sample_ratio_check([-1, 2], [50, 50])
+
+
+def test_targeted_deflation_is_flagged_by_sample_ratio_check() -> None:
+    """The attack from the review: ids chosen to hash into control, each a non-converting
+    exposure. 10,000 real visitors per arm converting at 5%; 1,300 fake ones added to control
+    are enough for the z-test to call the treatment a significant winner with no real
+    difference. The same counts fail the sample ratio check by a wide margin."""
+    real, conversions, fake = 10_000, 500, 1_300
+    z = d.two_proportion_z_test(conversions, real + fake, conversions, real)
+    assert z is not None and z.significant and z.diff > 0  # a manufactured "winner"
+    check = d.sample_ratio_check([real + fake, real], [50, 50])
+    assert check is not None and check.mismatch
+    assert check.chi_square == pytest.approx(fake**2 / 2 / (real + fake / 2))
+    assert check.p_value < 1e-15
