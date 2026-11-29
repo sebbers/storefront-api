@@ -291,10 +291,15 @@ class VariantCounts:
 def experiment_counts(session: Session, experiment_id: int) -> list[VariantCounts]:
     """Per variant: exposed visitors, converted visitors and the revenue they brought.
 
-    A visitor converts when an order_paid event belongs to them (same visitor id, or the user
-    the visitor was linked to on login) and happened at or after their assignment, and before
-    the experiment stopped. Revenue sums those orders' totals. Each visitor is counted once
-    (the per-visitor CTE), however many orders they placed."""
+    An order_paid event can belong to an exposure by visitor id, or through the user the
+    visitor was linked to on login, and only counts if it happened at or after the assignment
+    and before the experiment stopped. One user on two devices can have two exposures, in two
+    different variants, that both match the same order through user_id. So each order is first
+    credited to exactly one exposure (the `credited` CTE): the exposure with the same visitor id
+    if there is one, else the earliest eligible exposure. Without this, one order would count as
+    a conversion (and its revenue) in both arms, and the arms would no longer be independent.
+
+    Then each visitor is counted once (the per-visitor CTE), however many orders they placed."""
     rows = session.execute(
         text(
             """
@@ -304,20 +309,32 @@ def experiment_counts(session: Session, experiment_id: int) -> list[VariantCount
                   JOIN experiments x ON x.id = a.experiment_id
                  WHERE a.experiment_id = :eid
             ),
+            credited AS (
+                -- Every (order event, eligible exposure) pair, reduced to one exposure per event.
+                -- DISTINCT ON keeps the first row per e.id in the ORDER BY: the exact visitor
+                -- match first (true sorts after false, hence DESC), then the earliest exposure,
+                -- then visitor_id so ties are deterministic.
+                SELECT DISTINCT ON (e.id)
+                       e.id                                     AS event_id,
+                       ex.visitor_id,
+                       (e.properties->>'total_cents')::bigint   AS total_cents
+                  FROM exposed ex
+                  JOIN events e
+                    ON e.name = 'order_paid'
+                   AND (e.visitor_id = ex.visitor_id
+                        OR (ex.user_id IS NOT NULL AND e.user_id = ex.user_id))
+                   AND e.occurred_at >= ex.assigned_at
+                   AND (ex.stopped_at IS NULL OR e.occurred_at < ex.stopped_at)
+                 ORDER BY e.id, (e.visitor_id = ex.visitor_id) DESC, ex.assigned_at, ex.visitor_id
+            ),
             per_visitor AS (
                 -- One row per exposed visitor; the LEFT JOIN keeps visitors who never bought.
-                -- An event matching both by visitor and by user is still one joined row.
                 SELECT ex.visitor_id,
                        ex.variant,
-                       count(e.id)                                             AS orders,
-                       coalesce(sum((e.properties->>'total_cents')::bigint), 0) AS revenue_cents
+                       count(c.event_id)                 AS orders,
+                       coalesce(sum(c.total_cents), 0)   AS revenue_cents
                   FROM exposed ex
-                  LEFT JOIN events e
-                         ON e.name = 'order_paid'
-                        AND (e.visitor_id = ex.visitor_id
-                             OR (ex.user_id IS NOT NULL AND e.user_id = ex.user_id))
-                        AND e.occurred_at >= ex.assigned_at
-                        AND (ex.stopped_at IS NULL OR e.occurred_at < ex.stopped_at)
+                  LEFT JOIN credited c ON c.visitor_id = ex.visitor_id
                  GROUP BY ex.visitor_id, ex.variant
             )
             SELECT variant,

@@ -217,3 +217,35 @@ def test_results_count_a_visitor_once_even_matching_by_visitor_and_user(db: Sess
     _paid(db, "v1", 700, NOW + timedelta(hours=1), user_id=buyer)  # matches both ways
     _, stats = service.results(db, exp)
     assert (stats[0].visitors, stats[0].conversions, stats[0].revenue_cents) == (1, 1, 700)
+
+
+def test_results_credit_one_order_to_one_exposure_across_devices(db: Session) -> None:
+    """One user, logged in on a laptop (control) and a phone (treatment), pays one order from
+    the phone. Both exposures match the order through user_id; it must count once, in the
+    phone's variant (exact visitor match wins), not as a conversion in both arms."""
+    buyer = make_user(db)
+    exp = make_experiment(db, key="devices", status="running", started_at=NOW)
+    make_assignment(db, exp, "laptop", "control", at=NOW, user_id=buyer)
+    make_assignment(db, exp, "phone", "treatment", at=NOW + timedelta(minutes=1), user_id=buyer)
+    _paid(db, "phone", 5000, NOW + timedelta(hours=1), user_id=buyer)
+
+    _, stats = service.results(db, exp)
+    by = {s.key: s for s in stats}
+    assert (by["control"].visitors, by["control"].conversions, by["control"].revenue_cents) == (1, 0, 0)
+    assert (by["treatment"].visitors, by["treatment"].conversions, by["treatment"].revenue_cents) == (1, 1, 5000)
+    assert sum(s.conversions for s in stats) == 1
+
+
+def test_results_credit_order_from_unexposed_device_to_earliest_exposure(db: Session) -> None:
+    """The order comes from a third device that was never exposed: it goes to the user's
+    earliest eligible exposure, once."""
+    buyer = make_user(db)
+    exp = make_experiment(db, key="devices2", status="running", started_at=NOW)
+    make_assignment(db, exp, "laptop", "control", at=NOW + timedelta(minutes=5), user_id=buyer)
+    make_assignment(db, exp, "phone", "treatment", at=NOW, user_id=buyer)
+    _paid(db, "tablet", 1200, NOW + timedelta(hours=1), user_id=buyer)
+
+    _, stats = service.results(db, exp)
+    by = {s.key: s for s in stats}
+    assert (by["treatment"].conversions, by["treatment"].revenue_cents) == (1, 1200)
+    assert (by["control"].conversions, by["control"].revenue_cents) == (0, 0)
