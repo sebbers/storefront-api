@@ -184,6 +184,8 @@ def test_canceled_subscriptions_end_in_the_past_over_their_lifetime(empty_orders
     """Regression: cancellations were start + 3 days, with start in the last 28 days, so some
     ended in the future and all of them were squeezed into the last month."""
     db = empty_orders
+    # A zone with DST: lifetimes that span a change must not overshoot `now` by the hour.
+    db.execute(text("SET LOCAL TimeZone = 'America/Los_Angeles'"))
     ltd.generate(db.connection(), scale=0.01, now=NOW, ledger=False)  # 200 subscriptions
     rows = db.execute(
         text(

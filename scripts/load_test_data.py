@@ -372,7 +372,11 @@ def generate(
                        END AS start
                   FROM (
                         SELECT x.*, CASE WHEN x.status = 'canceled'
-                                         THEN x.created + (CAST(:now AS timestamptz) - x.created) * x.r3 END AS ended
+                                         -- In exact seconds: an interval in days would move by an
+                                         -- hour across a DST change in the session's time zone.
+                                         THEN least(x.created + make_interval(secs => x.r3 * extract(
+                                                        epoch FROM CAST(:now AS timestamptz) - x.created)),
+                                                    CAST(:now AS timestamptz)) END AS ended
                           FROM (
                                 SELECT w.*,
                                        CASE WHEN w.r < 0.70 THEN 'active' WHEN w.r < 0.75 THEN 'past_due'
