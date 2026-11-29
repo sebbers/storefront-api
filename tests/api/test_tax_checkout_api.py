@@ -12,11 +12,12 @@ from app.services import tax_lookup
 from app.services.tax_lookup import ServiceAnswer, hash_for
 from tests.factories import login, make_product, make_user
 from tests.factories.commerce import ADDRESS, add_to_cart, checkout, make_fake, order_row, provider_override
-from tests.factories.tax import StubService, make_rate
+from tests.factories.tax import StubService, cache_into, make_rate
 
 
 @pytest.fixture(autouse=True)
-def _no_configured_service(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_configured_service(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_into(db, monkeypatch)
     monkeypatch.setattr(tax_lookup, "default_service", lambda: None)
 
 
@@ -58,6 +59,7 @@ def test_order_snapshots_rate_jurisdiction_and_detail(shop: TestClient, db: Sess
         "rate_bps": 950,
         "jurisdiction": "Springfield District",
         "address_hash": hash_for(Address(**ADDRESS)).hex(),
+        "tz": "America/Los_Angeles",
     }
     item = db.execute(text("SELECT * FROM order_items WHERE order_id = :o"), {"o": order.id}).one()
     assert (item.tax_cents, item.tax_rate_bps, item.tax_jurisdiction) == (950, 950, "Springfield District")

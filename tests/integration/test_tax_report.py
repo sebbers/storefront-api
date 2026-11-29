@@ -138,3 +138,35 @@ def test_report_rejects_bad_ranges(db: Session, start: date, end: date) -> None:
     with pytest.raises(AppError) as err:
         service.report(db, from_date=start, to_date=end)
     assert err.value.status == 422
+
+
+# ---------------------------------------------------------------- jurisdiction time zones
+
+LA_TZ = {"tz": "America/Los_Angeles"}
+
+
+def test_month_is_the_jurisdictions_local_month(db: Session) -> None:
+    # 18:00 PDT on June 30 is 01:00 UTC on July 1: a California return files it under June.
+    make_order(db, [Line(10000, tax_cents=725)], paid_at=datetime(2026, 7, 1, 1, tzinfo=UTC), tax_detail=LA_TZ)
+    # 00:30 PDT on July 1.
+    make_order(db, [Line(10000, tax_cents=750)], paid_at=datetime(2026, 7, 1, 7, 30, tzinfo=UTC), tax_detail=LA_TZ)
+    assert rows(db, date(2026, 6, 1), date(2026, 7, 31)) == [
+        (date(2026, 6, 1), "California", 1, 10000, 725, 0, 725),
+        (date(2026, 7, 1), "California", 1, 10000, 750, 0, 750),
+    ]
+
+
+def test_range_bounds_are_local_days_in_the_jurisdiction_zone(db: Session) -> None:
+    make_order(db, [Line(10000, tax_cents=725)], paid_at=datetime(2026, 7, 1, 1, tzinfo=UTC), tax_detail=LA_TZ)
+    # Local June 30: in a June report, not in a July one, though its UTC day is July 1.
+    assert rows(db, date(2026, 6, 30), date(2026, 6, 30)) == [(date(2026, 6, 1), "California", 1, 10000, 725, 0, 725)]
+    assert rows(db, date(2026, 7, 1), date(2026, 7, 31)) == []
+    # And a sale on local July 31 late evening (UTC Aug 1) is in the July report.
+    make_order(db, [Line(100, tax_cents=7)], paid_at=datetime(2026, 8, 1, 6, tzinfo=UTC), tax_detail=LA_TZ)
+    assert rows(db, date(2026, 7, 1), date(2026, 7, 31)) == [(date(2026, 7, 1), "California", 1, 100, 7, 0, 7)]
+
+
+@pytest.mark.parametrize("detail", [None, {}, {"tz": "Mars/Olympus_Mons"}, {"tz": "'; DROP TABLE orders; --"}])
+def test_orders_without_a_known_zone_use_utc(db: Session, detail: dict[str, str] | None) -> None:
+    make_order(db, [Line(10000, tax_cents=725)], paid_at=datetime(2026, 7, 1, 1, tzinfo=UTC), tax_detail=detail)
+    assert rows(db, date(2026, 6, 1), date(2026, 7, 31)) == [(date(2026, 7, 1), "California", 1, 10000, 725, 0, 725)]

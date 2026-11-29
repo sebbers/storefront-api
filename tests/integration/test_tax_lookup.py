@@ -1,23 +1,27 @@
 """Address -> rate lookup: precedence, cache reuse and expiry, service fallback, effective dates."""
 
+import threading
+import time
 from datetime import UTC, date, datetime, timedelta
 
 import httpx
 import pytest
+import structlog.testing
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.schemas.common import Address
 from app.services import tax_lookup
 from app.services.tax_lookup import HttpTaxService, ServiceAnswer, TaxServiceError, hash_for, lookup
-from tests.factories.tax import FRESNO, OREGON, SF, StubService, lookup_count, make_lookup, make_rate
+from tests.factories.tax import FRESNO, OREGON, SF, StubService, cache_into, lookup_count, make_lookup, make_rate
 
 NOW = datetime(2026, 6, 15, 12, tzinfo=UTC)
 TODAY = NOW.date()
 
 
 @pytest.fixture(autouse=True)
-def _no_configured_service(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_configured_service(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_into(db, monkeypatch)
     # Calls that don't pass service= use default_service(); make sure that's never the network.
     monkeypatch.setattr(tax_lookup, "default_service", lambda: None)
 
@@ -208,3 +212,96 @@ def test_expired_postal_rate_falls_through_to_the_region(db: Session) -> None:
     make_rate(db, jurisdiction="San Francisco", rate_bps=862, postal_code="94102", end=date(2026, 1, 1))
     loc = lookup(db, SF, on=TODAY, now=NOW, service=None)
     assert loc is not None and (loc.source, loc.rate_bps) == ("table", 725)
+
+
+# ---------------------------------------------------------------- full state names
+
+
+@pytest.mark.parametrize("region", ["California", "california", "Calif.", " CALIFORNIA "])
+def test_full_state_name_finds_the_region_row(db: Session, ca_rates: None, region: str) -> None:
+    loc = lookup(db, FRESNO.model_copy(update={"region": region}), on=TODAY, now=NOW, service=None)
+    assert loc is not None and (loc.jurisdiction, loc.rate_bps, loc.source) == ("California", 725, "table")
+
+
+def test_state_name_and_code_share_a_cache_entry() -> None:
+    assert hash_for(FRESNO.model_copy(update={"region": "California"})) == hash_for(FRESNO)
+
+
+def test_state_names_are_not_mapped_outside_the_us(db: Session) -> None:
+    make_rate(db, jurisdiction="Not US", country="MX", region="CA", rate_bps=500)
+    addr = Address(line1="1 Calle", city="X", region="California", postal_code="", country="MX")
+    assert lookup(db, addr, on=TODAY, now=NOW, service=None) is None
+
+
+# ---------------------------------------------------------------- logs and bounds
+
+
+def test_service_failure_log_has_no_address_or_url(db: Session, ca_rates: None) -> None:
+    svc = HttpTaxService(
+        "https://tax.example.test/rates?api_key=sekrit",
+        client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(503))),
+    )
+    with structlog.testing.capture_logs() as logs:
+        loc = lookup(db, SF, on=TODAY, now=NOW, service=svc)
+    assert loc is not None and loc.source == "postal_fallback"
+    failed = [e for e in logs if e["event"] == "tax_service_failed"]
+    assert failed == [
+        {"event": "tax_service_failed", "log_level": "warning", "error_type": "TaxServiceError", "status": 503}
+    ]
+    dumped = repr(logs)
+    for leak in ("Market", "line1", "94102", "sekrit", "tax.example.test"):
+        assert leak not in dumped
+
+
+def test_a_hung_service_falls_back_within_the_deadline(
+    db: Session, ca_rates: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tax_lookup, "SERVICE_DEADLINE_SECONDS", 0.2)
+    release = threading.Event()
+
+    class Hung:
+        def lookup(self, address: Address) -> ServiceAnswer:
+            release.wait(5)
+            return ServiceAnswer("late", 1)
+
+    started = time.monotonic()
+    try:
+        loc = lookup(db, SF, on=TODAY, now=NOW, service=Hung())
+    finally:
+        release.set()
+    assert time.monotonic() - started < 1.0
+    assert loc is not None and loc.source == "postal_fallback"
+    assert lookup_count(db) == 0
+
+
+def test_busy_service_slots_fall_back_without_calling(
+    db: Session, ca_rates: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slots = threading.BoundedSemaphore(1)
+    slots.acquire()
+    monkeypatch.setattr(tax_lookup, "_SLOTS", slots)
+    svc = StubService(answer=ServiceAnswer("X", 1))
+    loc = lookup(db, SF, on=TODAY, now=NOW, service=svc)
+    assert loc is not None and loc.source == "postal_fallback" and svc.calls == []
+
+
+@pytest.mark.parametrize("field", ["line1", "city", "region", "postal_code", "country"])
+def test_overlong_address_fields_are_never_sent_to_the_service(db: Session, ca_rates: None, field: str) -> None:
+    svc = StubService(answer=ServiceAnswer("X", 1))
+    addr = FRESNO.model_copy(update={field: "A" * (tax_lookup.MAX_FIELD_LENGTH + 1)})
+    lookup(db, addr, on=TODAY, now=NOW, service=svc)
+    assert svc.calls == []
+    at_limit = FRESNO.model_copy(update={"line1": "A" * tax_lookup.MAX_FIELD_LENGTH})
+    lookup(db, at_limit, on=TODAY, now=NOW, service=svc)
+    assert len(svc.calls) == 1
+
+
+def test_a_failed_cache_write_still_returns_the_answer(
+    db: Session, ca_rates: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(**row: object) -> None:
+        raise RuntimeError("pool exhausted")
+
+    monkeypatch.setattr(tax_lookup, "store_lookup", broken)
+    loc = lookup(db, SF, on=TODAY, now=NOW, service=StubService(answer=ServiceAnswer("SF svc", 870)))
+    assert loc is not None and (loc.source, loc.rate_bps) == ("service", 870)

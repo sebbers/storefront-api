@@ -355,8 +355,11 @@ def list_lookups(
 
 # Tax collected by jurisdiction and month, from the order_items snapshots of paid orders.
 #
-# - "Paid" = paid_at is set (paid, partially_refunded, refunded). The month is the UTC month of
-#   paid_at, and the range is half-open on paid_at: [from_ts, to_ts).
+# - "Paid" = paid_at is set (paid, partially_refunded, refunded). Days and months are in the
+#   sale's jurisdiction zone: `tax_detail->>'tz'` as quote_tax recorded it (only zones in
+#   :zones are trusted, so a bad value can't break the query), else UTC. The range keeps orders
+#   whose local paid_at date is in [from_date, to_date]; [from_ts, to_ts) is a wider UTC
+#   window that only lets the index narrow the scan.
 # - Refunds: an order's succeeded refunds (capped at its total) are a fraction of what the
 #   customer paid, and each line's tax is reduced by the same fraction, rounded half-up per line:
 #   refunded_tax = round_half_up(line_tax * refunded / total). Numeric arithmetic, no overflow.
@@ -364,12 +367,20 @@ def list_lookups(
 # - Lines with no jurisdiction collected no tax and are left out.
 _REPORT_SQL = text(
     """
-    WITH paid AS (
+    WITH zoned AS (
         SELECT o.id, o.currency, o.total_cents,
-               CAST(date_trunc('month', o.paid_at AT TIME ZONE 'UTC') AS date) AS month
+               o.paid_at AT TIME ZONE (
+                   CASE WHEN o.tax_detail->>'tz' = ANY(CAST(:zones AS text[])) THEN o.tax_detail->>'tz'
+                        ELSE 'UTC' END
+               ) AS local_paid_at
           FROM orders o
          WHERE o.paid_at IS NOT NULL
            AND o.paid_at >= :from_ts AND o.paid_at < :to_ts
+    ),
+    paid AS (
+        SELECT id, currency, total_cents, CAST(date_trunc('month', local_paid_at) AS date) AS month
+          FROM zoned
+         WHERE CAST(local_paid_at AS date) BETWEEN :from_date AND :to_date
     ),
     refunded AS (
         SELECT p.order_id, SUM(r.amount_cents) AS amount_cents
@@ -408,8 +419,19 @@ _REPORT_SQL = text(
 )
 
 
-def tax_report(session: Session, *, from_ts: datetime, to_ts: datetime) -> list[TaxReportRow]:
-    rows = session.execute(_REPORT_SQL, {"from_ts": from_ts, "to_ts": to_ts}).all()
+def tax_report(
+    session: Session,
+    *,
+    from_date: date,
+    to_date: date,
+    from_ts: datetime,
+    to_ts: datetime,
+    zones: list[str],
+) -> list[TaxReportRow]:
+    rows = session.execute(
+        _REPORT_SQL,
+        {"from_date": from_date, "to_date": to_date, "from_ts": from_ts, "to_ts": to_ts, "zones": zones},
+    ).all()
     return [
         TaxReportRow(
             month=r.month,

@@ -1,7 +1,9 @@
 """Sales tax: the quote checkout and renewals call, and the admin tax console.
 
 `quote_tax` keeps the contract signature. It resolves the billing address to a jurisdiction
-and rate for `now`'s date (UTC) via app.services.tax_lookup, then taxes each line on
+and rate for `now`'s date in the jurisdiction's local time zone (app.domain.tax.tax_zone:
+California rates change at Pacific midnight; UTC where we don't know the zone) via
+app.services.tax_lookup, then taxes each line on
 (subtotal - discount) with half-up rounding per line (app.domain.tax). No address, or no
 rate for the address, means no tax.
 
@@ -13,13 +15,14 @@ violation into a 409 `tax_rate_overlap` instead of checking first and racing.
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app import audit
 from app.domain.lines import PricedLine, TaxResult, no_tax
-from app.domain.tax import normalize_postal_code, normalize_region, tax_lines
+from app.domain.tax import TAX_ZONES, normalize_postal_code, normalize_region, tax_lines, tax_zone
 from app.errors import AppError, Conflict, NotFound
 from app.pagination import clamp_limit, decode_cursor, encode_cursor
 from app.repositories import tax as repo
@@ -47,10 +50,11 @@ def quote_tax(
     address: Address | None,
     now: datetime,
 ) -> TaxResult:
-    """Tax per line on (subtotal - discount), using the rate for the address on `now`'s date."""
+    """Tax per line on (subtotal - discount), using the rate for the address on `now`'s local date."""
     if address is None:
         return no_tax(lines)
-    location = tax_lookup.lookup(session, address, on=tax_date(now), now=now)
+    zone = tax_zone(address.country, address.region)
+    location = tax_lookup.lookup(session, address, on=tax_date(now, zone), now=now)
     if location is None:
         return no_tax(lines)
     taxes = tax_lines(lines, line_discounts, location.rate_bps)
@@ -63,15 +67,17 @@ def quote_tax(
             "rate_bps": location.rate_bps,
             "jurisdiction": location.jurisdiction,
             "address_hash": location.address_hash.hex(),
+            # The zone the rate date was taken in; the tax report files the sale by the month
+            # of paid_at in this zone.
+            "tz": zone,
         },
     )
 
 
-def tax_date(now: datetime) -> date:
-    """The calendar day (UTC) whose rates apply to a sale at `now`."""
-    if now.tzinfo is None:
-        return now.date()
-    return now.astimezone(UTC).date()
+def tax_date(now: datetime, zone: str = "UTC") -> date:
+    """The calendar day in `zone` whose rates apply to a sale at `now` (naive `now` is UTC)."""
+    aware = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+    return aware.astimezone(ZoneInfo(zone)).date()
 
 
 # ---------------------------------------------------------------- shaping
@@ -98,7 +104,9 @@ def _lookup_out(r: repo.TaxLookupRow, now: datetime) -> TaxLookupOut:
 def _overlap() -> Conflict:
     return Conflict(
         "tax_rate_overlap",
-        "Another rate for this jurisdiction is already in effect for part of this date range",
+        "Another rate for this jurisdiction (same country and region) is already in effect for part of"
+        " this date range. A jurisdiction name can hold only one rate per period, so one name can't"
+        " cover several ZIP codes at once: give each ZIP-level rate its own jurisdiction name.",
         field="effective_from",
     )
 
@@ -161,7 +169,7 @@ def list_rates(
     rows = repo.list_rates(
         session,
         country=country.strip().upper() if country else None,
-        region=normalize_region(region) if region else None,
+        region=normalize_region(region, country) if region else None,
         jurisdiction=jurisdiction.strip() if jurisdiction else None,
         active_on=active_on,
         cursor=_rate_cursor(after),
@@ -204,7 +212,7 @@ def create_rate(session: Session, body: TaxRateCreate, *, actor_id: int | None) 
         lambda: repo.insert_rate(
             session,
             country=body.country,
-            region=normalize_region(body.region),
+            region=normalize_region(body.region, body.country),
             jurisdiction=body.jurisdiction,
             postal_code=_postal(body.country, body.postal_code),
             rate_bps=body.rate_bps,
@@ -251,7 +259,7 @@ def update_rate(session: Session, rate_id: int, body: TaxRateUpdate, *, actor_id
             session,
             rate_id,
             country=country,
-            region=normalize_region(pick("region")),
+            region=normalize_region(pick("region"), country),
             jurisdiction=pick("jurisdiction"),
             postal_code=postal_code,
             rate_bps=pick("rate_bps"),
@@ -345,15 +353,21 @@ def delete_lookup(session: Session, lookup_id: int, *, actor_id: int | None) -> 
 
 def report(session: Session, *, from_date: date, to_date: date) -> TaxReport:
     """Tax collected by jurisdiction by month for orders paid between the two dates (both
-    inclusive, UTC), net of succeeded refunds proportionally. See repositories/tax.py."""
+    inclusive), net of succeeded refunds proportionally. Days and months are in each sale's
+    jurisdiction zone (the `tz` of its tax snapshot, UTC without one). See repositories/tax.py."""
     if to_date < from_date:
         raise AppError("invalid_request", "`to` must be on or after `from`", field="to", status=422)
     if (to_date - from_date).days > MAX_REPORT_DAYS:
         raise AppError("invalid_request", "The report covers at most 5 years", field="to", status=422)
     rows = repo.tax_report(
         session,
-        from_ts=datetime.combine(from_date, time.min, tzinfo=UTC),
-        to_ts=datetime.combine(to_date + timedelta(days=1), time.min, tzinfo=UTC),
+        from_date=from_date,
+        to_date=to_date,
+        # A local day lies within a day of its UTC day (offsets are under 15h): this coarse UTC
+        # window lets the paid_at index narrow the scan before the per-zone day filter.
+        from_ts=datetime.combine(from_date - timedelta(days=1), time.min, tzinfo=UTC),
+        to_ts=datetime.combine(to_date + timedelta(days=2), time.min, tzinfo=UTC),
+        zones=sorted(TAX_ZONES),
     )
     return TaxReport(
         from_date=from_date,

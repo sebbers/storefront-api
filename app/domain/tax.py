@@ -75,8 +75,65 @@ def normalize_country(country: str) -> str:
     return _clean(country).replace(" ", "")
 
 
-def normalize_region(region: str) -> str:
-    return _clean(region)
+# Full US state (and DC and territory) names, normalized like `_clean`, to USPS codes. Our rate
+# tables key US regions by the two-letter code, so "California" must find the "CA" row.
+US_REGION_CODES: dict[str, str] = {
+    "ALABAMA": "AL", "ALASKA": "AK", "ARIZONA": "AZ", "ARKANSAS": "AR", "CALIFORNIA": "CA",
+    "COLORADO": "CO", "CONNECTICUT": "CT", "DELAWARE": "DE", "DISTRICT OF COLUMBIA": "DC",
+    "FLORIDA": "FL", "GEORGIA": "GA", "HAWAII": "HI", "IDAHO": "ID", "ILLINOIS": "IL",
+    "INDIANA": "IN", "IOWA": "IA", "KANSAS": "KS", "KENTUCKY": "KY", "LOUISIANA": "LA",
+    "MAINE": "ME", "MARYLAND": "MD", "MASSACHUSETTS": "MA", "MICHIGAN": "MI", "MINNESOTA": "MN",
+    "MISSISSIPPI": "MS", "MISSOURI": "MO", "MONTANA": "MT", "NEBRASKA": "NE", "NEVADA": "NV",
+    "NEW HAMPSHIRE": "NH", "NEW JERSEY": "NJ", "NEW MEXICO": "NM", "NEW YORK": "NY",
+    "NORTH CAROLINA": "NC", "NORTH DAKOTA": "ND", "OHIO": "OH", "OKLAHOMA": "OK", "OREGON": "OR",
+    "PENNSYLVANIA": "PA", "RHODE ISLAND": "RI", "SOUTH CAROLINA": "SC", "SOUTH DAKOTA": "SD",
+    "TENNESSEE": "TN", "TEXAS": "TX", "UTAH": "UT", "VERMONT": "VT", "VIRGINIA": "VA",
+    "WASHINGTON": "WA", "WEST VIRGINIA": "WV", "WISCONSIN": "WI", "WYOMING": "WY",
+    "PUERTO RICO": "PR", "GUAM": "GU", "US VIRGIN ISLANDS": "VI", "VIRGIN ISLANDS": "VI",
+    "AMERICAN SAMOA": "AS", "NORTHERN MARIANA ISLANDS": "MP",
+    # Common abbreviations people type instead of the code.
+    "CALIF": "CA", "CAL": "CA", "WASH": "WA", "MASS": "MA", "PENN": "PA", "TENN": "TN",
+    "WASHINGTON DC": "DC", "WASHINGTON D C": "DC",
+}  # fmt: skip
+
+
+def normalize_region(region: str, country: str | None = None) -> str:
+    """Upper case, punctuation and spacing cleaned. For the US (or when the country is not
+    given), a full state name or common abbreviation becomes its USPS code."""
+    cleaned = _clean(region)
+    if country is None or normalize_country(country) == "US":
+        return US_REGION_CODES.get(cleaned, cleaned)
+    return cleaned
+
+
+# The time zone whose calendar decides which rate is in force and which month a sale is
+# reported in. States spanning two zones use the zone most of their population lives in.
+# Anything not listed falls back to UTC.
+_US_ZONES: dict[str, tuple[str, ...]] = {
+    "America/New_York": (
+        "CT", "DE", "DC", "FL", "GA", "IN", "KY", "ME", "MD", "MA", "MI", "NH", "NJ", "NY", "NC",
+        "OH", "PA", "RI", "SC", "VT", "VA", "WV",
+    ),
+    "America/Chicago": (
+        "AL", "AR", "IL", "IA", "KS", "LA", "MN", "MS", "MO", "NE", "ND", "OK", "SD", "TN", "TX", "WI",
+    ),
+    "America/Denver": ("CO", "ID", "MT", "NM", "UT", "WY"),
+    "America/Phoenix": ("AZ",),
+    "America/Los_Angeles": ("CA", "NV", "OR", "WA"),
+    "America/Anchorage": ("AK",),
+    "Pacific/Honolulu": ("HI",),
+    "America/Puerto_Rico": ("PR", "VI"),
+    "Pacific/Guam": ("GU", "MP"),
+    "Pacific/Pago_Pago": ("AS",),
+}  # fmt: skip
+REGION_TZ: dict[tuple[str, str], str] = {("US", code): zone for zone, codes in _US_ZONES.items() for code in codes}
+DEFAULT_TZ = "UTC"
+TAX_ZONES: frozenset[str] = frozenset(REGION_TZ.values()) | {DEFAULT_TZ}
+
+
+def tax_zone(country: str, region: str) -> str:
+    """IANA zone of the jurisdiction for (country, region); UTC when we don't know it."""
+    return REGION_TZ.get((normalize_country(country), normalize_region(region, country)), DEFAULT_TZ)
 
 
 def normalize_postal_code(country: str, postal_code: str) -> str:
@@ -97,7 +154,7 @@ def normalized_address_key(line1: str, city: str, region: str, postal_code: str,
         (
             _clean(line1),
             _clean(city),
-            normalize_region(region),
+            normalize_region(region, country),
             normalize_postal_code(country, postal_code),
             normalize_country(country),
         )

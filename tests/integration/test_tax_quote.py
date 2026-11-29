@@ -9,13 +9,14 @@ from sqlalchemy.orm import Session
 from app.domain.lines import PricedLine
 from app.services import tax, tax_lookup
 from app.services.tax_lookup import ServiceAnswer, hash_for
-from tests.factories.tax import FRESNO, OREGON, SF, StubService, make_rate
+from tests.factories.tax import FRESNO, OREGON, SF, StubService, cache_into, make_rate
 
 NOW = datetime(2026, 6, 15, 12, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
-def _no_configured_service(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_configured_service(db: Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_into(db, monkeypatch)
     monkeypatch.setattr(tax_lookup, "default_service", lambda: None)
 
 
@@ -62,6 +63,7 @@ def test_tax_per_line_with_discounts_and_detail(db: Session) -> None:
         "rate_bps": 725,
         "jurisdiction": "California",
         "address_hash": hash_for(FRESNO).hex(),
+        "tz": "America/Los_Angeles",
     }
 
 
@@ -82,11 +84,40 @@ def test_quote_uses_the_rate_for_nows_date(db: Session) -> None:
     assert day_before.line_tax == [725] and on_the_day.line_tax == [750]
 
 
-def test_tax_date_is_the_utc_date() -> None:
-    # 23:30 on the 14th in Los Angeles is already the 15th in UTC.
+def test_tax_date_is_the_local_date_in_the_zone() -> None:
+    # 23:30 on the 14th in Los Angeles is already the 15th in UTC, but still the 14th there.
     pacific = timezone(timedelta(hours=-7))
-    assert tax.tax_date(datetime(2026, 6, 14, 23, 30, tzinfo=pacific)) == date(2026, 6, 15)
-    assert tax.tax_date(datetime(2026, 6, 14, 23, 30, tzinfo=UTC)) == date(2026, 6, 14)
+    late = datetime(2026, 6, 14, 23, 30, tzinfo=pacific)
+    assert tax.tax_date(late, "America/Los_Angeles") == date(2026, 6, 14)
+    assert tax.tax_date(late) == date(2026, 6, 15)  # UTC by default
+    assert tax.tax_date(datetime(2026, 6, 14, 23, 30)) == date(2026, 6, 14)  # naive = UTC
+    assert tax.tax_date(datetime(2026, 7, 1, 1, tzinfo=UTC), "America/New_York") == date(2026, 6, 30)
+
+
+def test_ca_rate_change_applies_at_pacific_midnight_not_utc(db: Session) -> None:
+    # New rate from 2026-07-01. 18:00 PDT on June 30 is 01:00 UTC on July 1: still the old rate.
+    make_rate(db, jurisdiction="California", rate_bps=725, end=date(2026, 7, 1))
+    make_rate(db, jurisdiction="California", rate_bps=750, start=date(2026, 7, 1))
+    june_30_evening = datetime(2026, 7, 1, 1, tzinfo=UTC)
+    july_1_morning = datetime(2026, 7, 1, 7, 30, tzinfo=UTC)  # 00:30 PDT on July 1
+    before = tax.quote_tax(db, lines=[line(10000)], line_discounts=[0], address=FRESNO, now=june_30_evening)
+    after = tax.quote_tax(db, lines=[line(10000)], line_discounts=[0], address=FRESNO, now=july_1_morning)
+    assert before.line_tax == [725] and before.detail["tz"] == "America/Los_Angeles"
+    assert after.line_tax == [750]
+
+
+def test_unknown_region_uses_utc(db: Session) -> None:
+    make_rate(db, jurisdiction="Somewhere", country="ZZ", region="Q1", rate_bps=500)
+    addr = FRESNO.model_copy(update={"country": "ZZ", "region": "Q1"})
+    result = tax.quote_tax(db, lines=[line(10000)], line_discounts=[0], address=addr, now=NOW)
+    assert result.line_tax == [500] and result.detail["tz"] == "UTC"
+
+
+def test_full_state_name_is_taxed_like_the_code(db: Session) -> None:
+    make_rate(db, jurisdiction="California", rate_bps=725)
+    addr = FRESNO.model_copy(update={"region": "California"})
+    result = tax.quote_tax(db, lines=[line(10000)], line_discounts=[0], address=addr, now=NOW)
+    assert result.line_tax == [725] and result.jurisdiction == "California"
 
 
 def test_empty_cart_quotes_empty(db: Session) -> None:

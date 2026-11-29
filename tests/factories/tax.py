@@ -1,13 +1,17 @@
 """Tax test helpers: rates, cache rows, a stub rate service, paid orders for the report."""
 
+import json
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from itertools import count
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.repositories import tax as tax_repo
 from app.schemas.common import Address
+from app.services import tax_lookup
 from app.services.tax_lookup import ServiceAnswer, TaxServiceError, hash_for
 from tests.factories import make_product, make_user
 
@@ -61,6 +65,16 @@ def make_lookup(
     )
 
 
+def cache_into(db: Session, monkeypatch: Any) -> None:
+    """Point tax_lookup's own-transaction cache write at the test's rolled-back session, so
+    tests using `db` leave nothing committed behind (and can see the row they wrote)."""
+
+    def store(**row: Any) -> None:
+        tax_repo.upsert_lookup(db, **row)
+
+    monkeypatch.setattr(tax_lookup, "store_lookup", store)
+
+
 def lookup_count(db: Session) -> int:
     return int(db.execute(text("SELECT count(*) FROM tax_lookups")).scalar_one())
 
@@ -100,6 +114,7 @@ def make_order(
     status: str | None = None,
     refunds: tuple[tuple[int, str], ...] = (),
     user_id: int | None = None,
+    tax_detail: dict[str, Any] | None = None,
 ) -> int:
     """An order with item snapshots, a succeeded payment if paid, and refunds (amount, status)."""
     uid = user_id or make_user(db)
@@ -113,7 +128,8 @@ def make_order(
         db.execute(
             text(
                 "INSERT INTO orders (user_id, kind, status, subtotal_cents, discount_cents, tax_cents, total_cents,"
-                " paid_at) VALUES (:u, 'checkout', :st, :sub, :disc, :tax, :tot, :paid) RETURNING id"
+                " paid_at, tax_detail) VALUES (:u, 'checkout', :st, :sub, :disc, :tax, :tot, :paid,"
+                " CAST(:detail AS jsonb)) RETURNING id"
             ),
             {
                 "u": uid,
@@ -123,6 +139,7 @@ def make_order(
                 "tax": tax,
                 "tot": total,
                 "paid": paid_at,
+                "detail": json.dumps(tax_detail) if tax_detail is not None else None,
             },
         ).scalar_one()
     )

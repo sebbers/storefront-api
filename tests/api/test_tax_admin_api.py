@@ -148,6 +148,25 @@ def test_c10_api_rejects_overlap_with_409_and_allows_adjacent(client: TestClient
     assert audit_rows(db, "tax_rate.updated") == []
 
 
+def test_c10_one_jurisdiction_name_holds_one_zip_per_period(client: TestClient, admin: int) -> None:
+    # Known schema limit: postal_code is not part of the C10 exclusion, so a second ZIP under the
+    # same jurisdiction name and dates overlaps. The 409 says so and how to model it instead.
+    sf = new_rate(jurisdiction="San Francisco", postal_code="94102", rate_bps=862)
+    assert client.post(f"{API}/rates", json=sf).status_code == 201
+    second_zip = client.post(f"{API}/rates", json={**sf, "postal_code": "94103"})
+    assert second_zip.status_code == 409
+    error = second_zip.json()["error"]
+    assert error["code"] == "tax_rate_overlap" and "ZIP" in error["message"]
+    own_name = client.post(f"{API}/rates", json={**sf, "postal_code": "94103", "jurisdiction": "San Francisco 94103"})
+    assert own_name.status_code == 201, own_name.text
+
+
+def test_create_rate_maps_a_full_state_name_to_its_code(client: TestClient, admin: int) -> None:
+    res = client.post(f"{API}/rates", json=new_rate(region="California"))
+    assert res.status_code == 201, res.text
+    assert res.json()["region"] == "CA"
+
+
 def test_get_rate_and_404(client: TestClient, db: Session, admin: int) -> None:
     rate_id = make_rate(db, jurisdiction="California", start=date(2026, 1, 1), end=date(2026, 7, 1))
     res = client.get(f"{API}/rates/{rate_id}")
