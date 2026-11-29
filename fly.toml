@@ -1,0 +1,110 @@
+# Fly.io config for the Tillset API: https://api.tillset.com
+# One image (Dockerfile), two process groups: `app` (HTTP) and `worker` (the job queue).
+# Secrets (DATABASE_URL, Stripe, Resend, GitHub, ADMIN_MCP_TOKEN) are set by deploy/bootstrap.sh,
+# never here. Runbook: docs/deploy.md.
+
+app = "tillset-api"
+# iad (Ashburn): Managed Postgres runs there, it is one of Fly's two cheapest regions, and it is
+# closest to the us-east APIs every request path ends at (Stripe, Resend). The web app and the
+# database are in the same region, so the hop that matters (web -> API -> Postgres) is local
+# whichever coast is picked. sjc would only shorten the browser -> edge hop for West Coast
+# visitors, and Fly's edge terminates TLS near them anyway.
+primary_region = "iad"
+# Wait this long after SIGTERM before SIGKILL: the worker finishes its current job (jobs hold a
+# 60s lease, but handlers are short) and uvicorn drains requests (20s graceful shutdown, deploy/serve.py).
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[deploy]
+  # Runs once per deploy in a temporary machine from the new image, before any machine is
+  # replaced. A failed migration stops the deploy and the old release keeps serving.
+  release_command = "alembic upgrade head"
+  release_command_timeout = "5m"
+  # One machine per group: rolling replaces it in place (a few seconds of 502s on /api while
+  # the new machine boots). bluegreen would avoid that but needs health checks on every group
+  # and briefly doubles the app's connections; see "Connection budget" in docs/deploy.md.
+  strategy = "rolling"
+
+[env]
+  ENV = "prod"
+  LOG_LEVEL = "INFO"
+  LOG_JSON = "true"
+  # Fly's proxy sets Fly-Client-IP; the web app forwards it over the private network.
+  TRUST_PROXY = "true"
+  SESSION_COOKIE_SECURE = "true"
+  PAYMENT_PROVIDER = "stripe"
+  APP_URL = "https://tillset.com"
+  # The API's public origin *as the browser sees it*. The browser only ever talks to
+  # tillset.com (the web app proxies /api/* here), session and OAuth-state cookies are
+  # host-only, and API_URL is used for exactly one thing: the GitHub OAuth callback
+  # (app/services/oauth.py). So it must be https://tillset.com, not https://api.tillset.com:
+  # a callback on api.tillset.com would never see the state cookie set on tillset.com, and
+  # the session cookie it sets would never reach tillset.com. api.tillset.com still serves the
+  # same app for Stripe webhooks, the admin MCP client and curl. See docs/deploy.md.
+  API_URL = "https://tillset.com"
+  EMAIL_BACKEND = "resend"
+  EMAIL_FROM = "Tillset <receipts@tillset.com>"
+  METRICS_ENABLED = "true"
+  # Per process. Developer plan: 20 connections in total. One process per machine:
+  #   app machine     4 pool + 2 overflow = 6
+  #   worker machine  4 pool + 2 overflow = 6
+  #   release_command (alembic, NullPool)  1   (before machines are replaced, not alongside)
+  #   steady-state worst case 12; 8 left for fly ssh scripts, psql and MPG's own use.
+  DB_POOL_SIZE = "4"
+  DB_MAX_OVERFLOW = "2"
+
+# Each command replaces the image's CMD; the ENTRYPOINT (deploy/entrypoint.sh) still wraps it.
+[processes]
+  app = "python -m deploy.serve"    # uvicorn app.main:app on [::]:8080, IPv4 + IPv6
+  worker = "python -m app.jobs.worker"
+
+[http_service]
+  processes = ["app"]
+  internal_port = 8080
+  force_https = true
+  # Always on: Stripe webhooks and the worker's emails shouldn't wait for a cold start.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [http_service.concurrency]
+    # Requests, not connections: the web app keeps connections alive and multiplexes many
+    # requests over few of them. Each app process has 6 database connections and a 40-thread
+    # pool, so past ~25 in flight requests mostly queue for a connection; at hard_limit the
+    # proxy holds new requests (or routes them to another machine) instead of piling them on.
+    type = "requests"
+    soft_limit = 25
+    hard_limit = 50
+
+  [[http_service.checks]]
+    # /readyz: database reachable and migrations at head; 503 otherwise.
+    grace_period = "15s"
+    interval = "15s"
+    timeout = "5s"
+    method = "GET"
+    path = "/readyz"
+
+# Fly's managed Prometheus scrapes this over the private network (6PN). Both groups serve it:
+# the worker is where most orders become paid, so most business counters move there.
+# Never exposed publicly: no [[services]] entry declares 9091.
+[[metrics]]
+  port = 9091
+  path = "/metrics"
+  processes = ["app", "worker"]
+
+[[restart]]
+  policy = "always"
+  processes = ["app", "worker"]
+
+[[vm]]
+  processes = ["app"]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[[vm]]
+  processes = ["worker"]
+  size = "shared-cpu-1x"
+  memory = "512mb"
