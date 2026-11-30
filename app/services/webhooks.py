@@ -266,8 +266,12 @@ def _reported_status(session: Session, obj: dict[str, Any], reported: PaymentSta
     """payment_intent.payment_failed for an off-session charge (a renewal or usage invoice)
     that only needs the customer to authenticate is requires_action, not failed: the intent
     can still be confirmed with its client_secret. An on-session checkout's failed 3DS is a
-    failure as before (the customer is on the page and retries there)."""
-    if reported != "failed":
+    failure as before (the customer is on the page and retries there).
+
+    It is still a failure report, so it never moves anything backwards: a payment that already
+    failed stays failed (no failed -> requires_action), and its order is never reopened
+    (`_apply_intent_event` skips the order's retry arrow for a remapped event)."""
+    if reported != "failed" or payment.status == "failed":
         return reported
     error = obj.get("last_payment_error") or {}
     if not isinstance(error, dict) or error.get("code") != "authentication_required":
@@ -293,6 +297,7 @@ def _apply_intent_event(
     if payment is None:
         log.warning("webhook.unknown_payment", intent_id=obj.get("id"))
         return None
+    from_failure = reported == "failed"
     reported = _reported_status(session, obj, reported, payment)
     secret = obj.get("client_secret")
     if reported == "requires_action" and isinstance(secret, str) and secret:
@@ -385,7 +390,9 @@ def _apply_intent_event(
         # retries cancel an abandoned 3DS intent before charging again, on the same order.
         if order.status == "pending" and order.kind == "checkout":
             _move_order(session, order, "cancel", now=now)
-    elif new_status in ("processing", "requires_action") and order.status == "failed":
+    elif new_status in ("processing", "requires_action") and order.status == "failed" and not from_failure:
+        # Only a genuine new attempt reopens a failed order; a payment_failed remapped to
+        # requires_action (off-session authentication_required) never moves it back.
         _move_order(session, order, "retry", now=now)
     return None
 
