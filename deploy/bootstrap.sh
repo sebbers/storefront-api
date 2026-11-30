@@ -10,6 +10,7 @@
 #   3. the API's secrets (Stripe test keys, Resend, GitHub OAuth, a generated ADMIN_MCP_TOKEN)
 #   4. public IPs (a dedicated IPv6 and a shared IPv4, both free) for both apps
 #   5. TLS certificates for tillset.com, www.tillset.com (web) and api.tillset.com (API)
+#      (www is redirected to the apex by a Cloudflare rule; see the DNS output)
 #   6. optionally, a deploy token per app stored straight into each GitHub repo's FLY_API_TOKEN
 # and then prints the DNS records to add in Cloudflare.
 #
@@ -282,13 +283,25 @@ cat <<EOF
                                                            DNS only (grey cloud)
     AAAA   $APEX            ${WEB_V6:-<see fly ips list -a $WEB_APP>}
                                                            DNS only (grey cloud)
-    CNAME  www                 $WEB_APP.fly.dev             DNS only (grey cloud)
+    CNAME  www                 $WEB_APP.fly.dev             Proxied (orange cloud), with the
+                                                           redirect rule below
     CNAME  api                 $API_APP.fly.dev             DNS only (grey cloud)
+
+    www.$APEX must redirect to https://$APEX, not serve the site: cookies are host-only
+    and APP_URL/API_URL name the apex, so on www a GitHub sign-in fails (oauth_state_invalid:
+    the state cookie is on www, the callback lands on the apex) and the guest cart and visitor
+    id are lost on the way to the apex. Nothing in the web app redirects yet, so in Cloudflare:
+    Rules > Redirect Rules > Create rule > "Redirect from WWW to root" template, or a custom
+    rule: hostname equals www.$APEX -> dynamic, concat("https://$APEX", http.request.uri.path),
+    status 308, preserve query string. Redirect rules only run on proxied records, which is
+    why www alone is proxied; its requests never reach Fly, so the reasons below for "DNS
+    only" don't apply to it. (Once the web app redirects www itself, it can go back to DNS
+    only; the Fly certificate for www stays valid either way, via its _acme-challenge record.)
 
     Plus the _acme-challenge CNAMEs below (they let Fly issue and renew certificates by DNS,
     before traffic arrives). Resend's records come from the Resend dashboard (docs/deploy.md).
 
-    Why "DNS only", not proxied: Fly terminates TLS itself with its own Let's Encrypt
+    Why "DNS only", not proxied, for the apex and api: Fly terminates TLS itself with its own Let's Encrypt
     certificates and needs to see the real client. Through Cloudflare's proxy, Fly-Client-IP
     would be a Cloudflare edge address, so the API's per-IP rate limits (TRUST_PROXY) would
     throttle everyone behind one edge together; certificate validation can fail behind the

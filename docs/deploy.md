@@ -10,11 +10,13 @@ below for the owner to run. Everything else is in the repos:
 |---|---|
 | `fly.toml` | `tillset-api`: process groups, env, health check, metrics, machine sizes |
 | `Dockerfile`, `.dockerignore` | the API image (uv, Python 3.13 slim, non-root) |
-| `deploy/entrypoint.sh` | normalises `DATABASE_URL`'s scheme, then runs the command |
+| `deploy/entrypoint.sh` | runs from `/app` with the venv on `PATH`, normalises `DATABASE_URL`'s scheme, then runs the command (also the wrapper for `fly ssh console -C`) |
+| `deploy/release.sh` | the `release_command`: `alembic upgrade head` with lock and statement timeouts |
 | `deploy/serve.py` | uvicorn on one IPv4 + IPv6 socket (the `app` process) |
 | `deploy/bootstrap.sh` | one-time, re-runnable setup: apps, database, secrets, IPs, certificates |
 | `.github/workflows/deploy.yml` | deploy on push to main once CI passes, then smoke-check |
 | `scripts/healthcheck.py` | the smoke check (standard library only) |
+| `deploy/tests/` | tests for all of the above and `fly.toml`'s invariants: `uv run pytest deploy/tests` |
 | storefront-fe: `fly.toml`, `Dockerfile`, `.github/workflows/deploy.yml` | `tillset-web` |
 
 ## Architecture
@@ -38,7 +40,7 @@ below for the owner to run. Everything else is in the repos:
    tillset-api  (one image, two process groups, iad)
      app     1 machine  uvicorn app.main:app  :8080 public   :9091 metrics (private)
      worker  1 machine  python -m app.jobs.worker            :9091 metrics (private)
-     release_command    alembic upgrade head (temporary machine, once per deploy)
+     release_command    deploy/release.sh: alembic upgrade head (temporary machine, once per deploy)
                                    |
                                    v
    tillset-db  Fly Managed Postgres 17, Developer plan (iad), direct URL, 20 connections
@@ -64,9 +66,12 @@ Why it is shaped like this:
   (Checked locally: Next's rewrite proxy forwards `Fly-Client-IP` as it came in and adds no
   `X-Forwarded-For`.) The name `app.process.tillset-api.internal` resolves only to the `app`
   process group; plain `tillset-api.internal` would include the worker, which serves nothing
-  on 8080. The URL is baked into the web build (`next.config.ts` runs at build time), so it's a
-  build arg in storefront-fe's `fly.toml`, and it must be a hostname: Next's route parser
-  rejects an IPv6 literal like `http://[fdaa::3]:8080`.
+  on 8080. The web app needs the URL twice: baked into the build for the `/api/*` rewrite
+  (`next.config.ts` runs at build time), and in the running server's environment for Server
+  Components and Server Functions, which call the API directly (`src/lib/server-api.ts`).
+  storefront-fe's `fly.toml` passes it once as a build arg and its Dockerfile carries it into
+  the runtime image. It must be a hostname: Next's route parser rejects an IPv6 literal like
+  `http://[fdaa::3]:8080`.
 - **The API listens on IPv4 and IPv6.** Fly's proxy reaches a machine over IPv4; 6PN is IPv6.
   `uvicorn --host ::` would be IPv6 only (asyncio sets `IPV6_V6ONLY`), so `deploy/serve.py`
   binds one dual-stack socket and hands it to uvicorn.
@@ -123,6 +128,9 @@ A dedicated IPv4 ($2/month) isn't needed: Fly routes a shared IPv4 by TLS SNI na
 
 ## First deploy (owner)
 
+**Merge order.** storefront-fe's frontend foundation branch (which sets `output: "standalone"`
+in `next.config.ts`) merges before its deploy branch; the web image can't build without it.
+
 Prerequisites: a Fly.io account with a payment method, `flyctl` (`brew install flyctl`), `gh`
 logged in (optional, for the deploy tokens), the tillset.com zone on Cloudflare, a Stripe
 account in **test mode**, a Resend account.
@@ -144,12 +152,20 @@ foundation work adds it). Without it the web build stops with an error saying so
 - *Stripe API keys*: Developers → API keys: the secret key (`sk_test_...`) and publishable key
   (`pk_test_...`). A restricted key (`rk_test_...`) also works.
 
-**2. Run the bootstrap** from the storefront-api root:
+**2. Validate both configs, then run the bootstrap** from the storefront-api root.
+`fly config validate` checks against the Fly platform and needs a login, so it couldn't be run
+when these files were written (they were checked against SchemaStore's schema, which wrongly
+rejects `release_command_timeout`, a documented `[deploy]` key). The deploy workflows run it
+on every deploy too.
 
 ```sh
 fly auth login
+fly config validate --strict                                   # storefront-api/fly.toml
+fly config validate --strict -c ../storefront-fe/fly.toml      # storefront-fe/fly.toml
 deploy/bootstrap.sh            # FLY_ORG=<org-slug> deploy/bootstrap.sh for a non-personal org
 ```
+
+(If validate says the app doesn't exist yet, run it again after bootstrap's step 1.)
 
 It creates `tillset-api`, `tillset-web` and the `tillset-db` cluster, attaches the cluster
 (`DATABASE_URL`), asks for each secret without echoing it, generates `ADMIN_MCP_TOKEN`
@@ -158,18 +174,30 @@ IPs, adds the three certificates, offers to store a per-app deploy token as `FLY
 each GitHub repo, and prints the DNS records. Secrets are *staged*: the first deploy applies
 them. Re-run it any time; it skips what exists.
 
-**3. Add the DNS records in Cloudflare** exactly as printed, every one **DNS only** (grey
-cloud):
+**3. Add the DNS records in Cloudflare** exactly as printed. Every one is **DNS only** (grey
+cloud) except `www`:
 
-| Type | Name | Content |
-|---|---|---|
-| A | `tillset.com` | tillset-web's shared IPv4 |
-| AAAA | `tillset.com` | tillset-web's IPv6 |
-| CNAME | `www` | `tillset-web.fly.dev` |
-| CNAME | `api` | `tillset-api.fly.dev` |
-| CNAME | `_acme-challenge`, `_acme-challenge.www`, `_acme-challenge.api` | the targets `fly certs setup` printed |
+| Type | Name | Content | Proxy |
+|---|---|---|---|
+| A | `tillset.com` | tillset-web's shared IPv4 | DNS only |
+| AAAA | `tillset.com` | tillset-web's IPv6 | DNS only |
+| CNAME | `www` | `tillset-web.fly.dev` | **Proxied**, plus the redirect rule below |
+| CNAME | `api` | `tillset-api.fly.dev` | DNS only |
+| CNAME | `_acme-challenge`, `_acme-challenge.www`, `_acme-challenge.api` | the targets `fly certs setup` printed | DNS only |
 
-Why not proxied: Fly terminates TLS with its own Let's Encrypt certificates and needs the
+**Redirect www to the apex** (Cloudflare → Rules → Redirect Rules → Create rule; the "Redirect
+from WWW to root" template does exactly this): when hostname equals `www.tillset.com`, dynamic
+redirect to `concat("https://tillset.com", http.request.uri.path)`, status **308**, preserve
+query string. Why: cookies are host-only and `APP_URL`/`API_URL` name the apex. On www, "Sign
+in with GitHub" sets the OAuth state cookie on www while GitHub calls back to tillset.com, which
+answers `oauth_state_invalid`; and the guest cart (`sf_cart`) and visitor id (`sf_vid`) are
+lost as soon as a redirect lands the visitor on the apex. Redirect rules only run on proxied
+records, hence the one orange cloud; those requests never reach Fly, so the reasons below
+don't apply to it. Fly still holds a www certificate (validated through its `_acme-challenge`
+record), so if the web app ever redirects www itself (open question for storefront-fe's
+`src/proxy.ts`), www can go back to DNS only without a certificate gap.
+
+Why the rest are not proxied: Fly terminates TLS with its own Let's Encrypt certificates and needs the
 real client. Behind Cloudflare's proxy, `Fly-Client-IP` would be a Cloudflare edge address, so
 the per-IP rate limits would throttle everyone behind one edge together; certificate
 validation can fail behind the proxy; and each request would be TLS-terminated twice for no
@@ -212,12 +240,27 @@ page shows paid, Stripe → Webhooks shows 200 deliveries, Resend → Emails sho
 (and the same with `tillset-web` / `storefront-fe`). From then on every push to main that
 passes CI deploys and smoke-checks itself.
 
+In each repo, also: Settings → Environments → `production` → Deployment branches and tags →
+"Selected branches and tags" → add `main`. The workflows already refuse a manual run on any
+other branch; this rule makes GitHub refuse it too, so `FLY_API_TOKEN` (an environment-scoped
+secret, if you move it there) is never handed to a job from a feature branch.
+
+Optional, once the storefront has a page rendered server-side from API data: set repository
+variables `SMOKE_SSR_PATH` (for example `/products`) and `SMOKE_SSR_EXPECT` (text that page
+contains only when the data arrived, for example `data-testid="product-card"`) in both repos.
+The smoke check then also proves the web server's *runtime* `API_URL` works, which the `/api`
+rewrite check can't (see storefront-fe `docs/deploy.md`). Until then that path is untested
+after a deploy: check one catalog page by eye.
+
 ## Post-deploy setup
 
 **Demo data.** The seed scripts refuse `ENV=prod` without `--force`. Run them on the app
-machine; each is idempotent. The commands go through `deploy/entrypoint.sh` so they work even
-if `DATABASE_URL` were ever stored with a `postgres://` scheme (bootstrap stores it as
-`postgresql+psycopg://`, so plain `python -m ...` works too):
+machine; each is idempotent. Always run one-off commands through `/app/deploy/entrypoint.sh`:
+`fly ssh console` sessions don't start in the image's working directory and may not get its
+`ENV`, and the project isn't an installed package, so a bare `python -m scripts.seed` fails
+with `No module named scripts` (and a bare `alembic` with "No config file alembic.ini"). The
+entrypoint `cd`s to `/app`, puts the venv first on `PATH` and `/app` on `PYTHONPATH`, and fixes
+a `postgres://` `DATABASE_URL` scheme (`deploy/tests` checks all three):
 
 ```sh
 fly ssh console -a tillset-api -g app -C "/app/deploy/entrypoint.sh python -m scripts.seed --force"
@@ -309,17 +352,87 @@ Same for `tillset-web` (no release command there). Two cases for the API:
 - **The bad release added a migration.** The old image doesn't know the new revision, so its
   `alembic upgrade head` would fail (hence `--skip-release-command`), and its `/readyz` would
   report `migrations_pending` and fail the health check. Downgrade first, from the *current*
-  image, which has the downgrade code, then roll back:
+  image, which has the downgrade code, then roll back. This is also the recovery when a deploy's
+  migration succeeded but the new machine never became healthy: from the moment the migration
+  commits, the *old* machine's `/readyz` is 503 too (its code is behind the database), so
+  nothing is in rotation until you either fix forward or do this:
 
   ```sh
-  fly ssh console -a tillset-api -g app -C "/app/deploy/entrypoint.sh alembic downgrade -1"
+  fly ssh console -a tillset-api -g app -C "/app/deploy/entrypoint.sh alembic -c /app/alembic.ini downgrade -1"
   fly deploy -a tillset-api --image registry.fly.io/tillset-api:<previous-tag> --rollback --skip-release-command --ha=false
   ```
 
   A downgrade that drops data can't be undone by the rollback; check the migration first, and
   take a backup (below) before you run it.
 
+  If the new machine can't boot at all, `fly ssh console` has nothing to connect to: run the
+  downgrade from a temporary machine of the current image instead,
+  `fly machine run <current image> -a tillset-api --rm --restart no --region iad -- /app/deploy/entrypoint.sh alembic -c /app/alembic.ini downgrade -1`
+  (it gets the app's secrets), then roll back as above.
+
 After a rollback, revert the bad commit on main so the next CI deploy doesn't bring it back.
+
+## Migrations on a live database
+
+The `release_command` (`deploy/release.sh`) runs `alembic upgrade head` while the old app and
+worker keep serving. Three consequences:
+
+- **Lock waits are capped.** DDL that needs a lock (`ALTER TABLE`, a plain `CREATE INDEX`)
+  queues behind any open transaction on its table, a job the worker holds for instance, and
+  every app query on that table then queues behind the DDL. So the migration connection runs
+  with `lock_timeout=5s` and `statement_timeout=120s` (through `PGOPTIONS`; the app's own
+  connections are unaffected). A migration that can't get its lock fails the deploy loudly
+  after 5 seconds with `LockNotAvailable`, nothing is half-applied (one transaction per
+  migration), and re-running the deploy usually succeeds. (Checked against Postgres 17
+  locally: with a transaction holding `orders`, the release failed in 5s; once it ended, the
+  release applied 0010.) For one deploy that needs longer, `fly deploy --env
+  MIGRATION_STATEMENT_TIMEOUT=10min ...`, and raise `release_command_timeout` in `fly.toml`
+  (5m now) above it first, or Fly kills the release machine before Postgres gives up.
+- **Indexes on big tables: `CREATE INDEX CONCURRENTLY`**, in a migration of its own that runs
+  outside a transaction (`with op.get_context().autocommit_block():`), so writes continue while
+  it builds. A plain `CREATE INDEX` blocks writes to the table for the whole build (0010's
+  indexes are plain: fine at today's table sizes, not later). `CONCURRENTLY` can leave an
+  `INVALID` index behind if it fails; drop it and retry.
+- **The old code must survive the new schema.** Between the migration committing and the
+  rolling replacement, the old release still serves (and its `/readyz` turns 503, see Rollback).
+  Make schema changes expand/contract: add columns and tables first (nullable or with defaults),
+  deploy code that uses them, and drop old ones in a later release. Never rename or drop in the
+  same release that stops using something. Today `/readyz` requires the database revision to
+  equal the code's head exactly; an open question for the app is to accept a revision that
+  descends from it, so the old machine stays ready after an additive migration.
+
+## Deploy order between the web app and the API
+
+The two repos deploy independently, each when its own CI passes, so nothing orders them.
+Keep every change deployable in either order:
+
+- **A web change that needs a new API endpoint or field**: merge and deploy the API first
+  (check `https://api.tillset.com/readyz` and the endpoint), then merge the web change. Until
+  the API is out, the web change must not depend on it (feature-flag it, or handle the 404).
+- **An API change that removes or changes something the web app uses**: deploy the web app
+  that no longer uses it first, then the API. Contract changes go through
+  storefront-contracts, whose versions make the dependency explicit.
+- **Rollbacks follow the same rule**: rolling the API back past an endpoint the live web app
+  uses breaks those pages; roll the web app back first.
+
+## Worker liveness
+
+The `worker` group has no HTTP service, so `fly.toml` gives it a machine check
+(`[checks.worker_alive]`, GET `:9091/metrics` every 30s, on the machine itself). It catches a
+dead or hard-wedged process, shows in `fly status` / `fly checks list -a tillset-api`, and gates
+rolling deploys. Fly checks don't restart machines (the restart policy does, on exit only), and
+a job loop that is stuck while the metrics thread still answers passes the check. That case
+shows up in the queue instead: add a Grafana alert on fly-metrics.net (Alerting → New alert
+rule, data source: the org's Prometheus):
+
+```promql
+max(storefront_jobs_oldest_queued_age_seconds{app="tillset-api"}) > 300
+```
+
+pending for 5 minutes, notifying your email. A due job waiting five minutes means no worker is
+claiming work (in normal running the oldest queued job is seconds old). Recover with
+`fly machine restart <worker machine id> -a tillset-api`; `fly logs -a tillset-api` shows
+the last job it started. The alert lives in Grafana, not in these repos.
 
 ## Rotating secrets
 
@@ -385,6 +498,9 @@ Not codified (each is a manual step above):
 - **Machine counts.** `fly.toml` has no count; `--ha=false` plus `fly scale count` decides it.
   The connection budget depends on it.
 - **Secret values**: by design. Only their names are checked.
+- **GitHub settings**: the `production` environment's deployment-branch rule, the
+  `FLY_API_TOKEN` secret, the optional `SMOKE_SSR_*` variables.
+- **The Cloudflare www redirect rule** and the worker queue-age alert in Grafana.
 - **Cloudflare DNS records**: entered by hand from bootstrap's output. Next step if wanted:
   Terraform's Cloudflare provider for the zone.
 - **Stripe webhook endpoint and event list**: dashboard or the CLI command above. If the event
