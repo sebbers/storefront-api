@@ -396,6 +396,27 @@ def insert_payment_method(
     return int(row) if row is not None else None
 
 
+def reattach_payment_method(
+    session: Session, payment_method_id: int, *, user_id: int, brand: str, last4: str, exp_month: int, exp_year: int
+) -> bool:
+    """Bring back the user's own removed card (entered again at checkout, attached to their
+    provider customer again)."""
+    return (
+        execute_count(
+            session,
+            text(
+                """
+                UPDATE payment_methods
+                   SET detached_at = NULL, brand = :brand, last4 = :last4, exp_month = :m, exp_year = :y
+                 WHERE id = :id AND user_id = :uid AND detached_at IS NOT NULL
+                """
+            ),
+            {"id": payment_method_id, "uid": user_id, "brand": brand, "last4": last4, "m": exp_month, "y": exp_year},
+        )
+        == 1
+    )
+
+
 def make_default_if_none(session: Session, *, user_id: int, payment_method_id: int) -> bool:
     """Make this card the user's default unless they already have a live one. The partial
     unique index payment_methods_one_default is the backstop against a concurrent insert."""

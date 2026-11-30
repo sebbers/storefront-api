@@ -386,10 +386,23 @@ def record_provider_status(
 MAKE_DEFAULT_ATTEMPTS = 3
 
 
+NOT_REUSABLE = "payment_method.not_reusable"
+_UNREPORTED = object()
+
+
 def _save_card(
-    session: Session, obj: dict[str, Any], *, order: orders_repo.Order, provider: str, card: CardDetails | None
-) -> None:
-    """Save the event's card for the order's user (once) and make it their default.
+    session: Session,
+    obj: dict[str, Any],
+    *,
+    order: orders_repo.Order,
+    provider: str,
+    card: CardDetails | None,
+    check_owner: bool = False,
+) -> str | None:
+    """Save the event's card for the order's user (once) and make it their default. Returns
+    None when the card is saved (or already was), else why it can't be charged later:
+    "payment_method.not_reusable" (attached to another customer or to none, or saved for
+    another account), or "payment_method.missing".
 
     Only orders with recurring lines (or a free trial) get here, and the subscriptions track
     starts the subscription on "order.paid" with the user's default card. So the card the
@@ -399,11 +412,17 @@ def _save_card(
     pm = _payment_method_id(obj)
     if pm is None:
         log.warning("payment_method.missing", order_id=order.id, object_id=obj.get("id"))
-        return
+        return "payment_method.missing"
     if card is None or card.id != pm:
         # The job handler always fetches it first; a missing card means it was not fetched,
         # so fail and let the job retry rather than start a subscription with no card.
         raise RuntimeError(f"card details for {pm} were not fetched before processing")
+    owner = getattr(card, "customer_id", _UNREPORTED)  # a provider that can't tell: unchecked
+    customer = orders_repo.contact(session, order.user_id).stripe_customer_id
+    if check_owner and owner is not _UNREPORTED and (owner is None or owner != customer):
+        # Off-session charges only work on a card attached to the customer charged.
+        log.warning(NOT_REUSABLE, order_id=order.id, payment_method=pm, reason="customer")
+        return NOT_REUSABLE
     new_id = payments_repo.insert_payment_method(
         session,
         user_id=order.user_id,
@@ -417,12 +436,22 @@ def _save_card(
     saved_id = new_id
     if saved_id is None:
         existing = payments_repo.find_payment_method(session, pm)
-        if existing is None or existing.user_id != order.user_id or existing.detached:
-            log.warning("payment_method.not_reusable", order_id=order.id, payment_method=pm)
-            return
-        if existing.is_default:
+        if existing is None or existing.user_id != order.user_id:
+            log.warning(NOT_REUSABLE, order_id=order.id, payment_method=pm, reason="other_account")
+            return NOT_REUSABLE
+        if existing.detached:
+            payments_repo.reattach_payment_method(
+                session,
+                existing.id,
+                user_id=order.user_id,
+                brand=card.brand,
+                last4=card.last4,
+                exp_month=card.exp_month,
+                exp_year=card.exp_year,
+            )
+        elif existing.is_default:
             log.info("payment_method.already_saved", order_id=order.id)
-            return
+            return None
         saved_id = existing.id
     is_default = _make_default(session, user_id=order.user_id, payment_method_id=saved_id)
     audit.record(
@@ -439,6 +468,7 @@ def _save_card(
         },
     )
     log.info("payment_method.saved", order_id=order.id, payment_method_id=saved_id, is_default=is_default)
+    return None
 
 
 def _make_default(session: Session, *, user_id: int, payment_method_id: int) -> bool:
@@ -489,7 +519,21 @@ def _apply_setup_succeeded(
         )
         log.error("order.needs_review", order_id=order.id, reason=reason)
         return f"needs_review: {reason}"
-    _save_card(session, obj, order=order, provider=provider, card=card)
+    not_saved = _save_card(session, obj, order=order, provider=provider, card=card, check_owner=True)
+    if not_saved is not None:
+        # No card we can charge at trial end: fail the setup instead of starting a trial that
+        # can only end in dunning. The checkout's order shows `failed`; the customer starts
+        # again with another card.
+        _move_order(session, order, "payment_failed", now=now)
+        audit.record(
+            session,
+            action="order.setup_failed",
+            entity_type="order",
+            entity_id=order.id,
+            after={"reason": not_saved, "event_id": stored.event_id, "setup_intent_id": obj.get("id")},
+        )
+        log.error("checkout.setup_failed", order_id=order.id, reason=not_saved)
+        return f"setup_failed: {not_saved}"
     fulfilment.mark_order_paid(session, order, now=now, payment_id=None)
     return None
 

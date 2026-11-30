@@ -75,6 +75,7 @@ class FakeProvider:
     _amounts: dict[str, int] = field(default_factory=dict)
     _intents: dict[str, PaymentIntent] = field(default_factory=dict)
     _setup_intents: dict[str, str] = field(default_factory=dict)  # id -> status
+    _setup_customers: dict[str, str] = field(default_factory=dict)  # id -> customer
     # Which customer a card is attached to (CardDetails.customer_id). A card not listed here is
     # attached to the customer of the newest SetupIntent (the browser confirms the SetupIntent
     # it was just given, as in the add-a-card flow). Before any SetupIntent the fake knows
@@ -222,6 +223,7 @@ class FakeProvider:
         def make() -> SetupIntent:
             sid = self._id("seti")
             self._setup_intents[sid] = "requires_payment_method"
+            self._setup_customers[sid] = customer_id
             return SetupIntent(sid, f"{sid}_secret")
 
         self._last_setup_customer = customer_id
@@ -244,6 +246,15 @@ class FakeProvider:
     def set_setup_intent_status(self, setup_intent_id: str, status: str) -> None:
         """Test/dev hook: the customer confirmed (or abandoned) the SetupIntent."""
         self._setup_intents[setup_intent_id] = status
+
+    def confirm_setup_intent(self, setup_intent_id: str, payment_method_id: str) -> str | None:
+        """Test/dev hook: the browser confirmed the SetupIntent with this card, which attaches the
+        card to the SetupIntent's customer. Returns that customer."""
+        self._setup_intents[setup_intent_id] = "succeeded"
+        customer = self._setup_customers.get(setup_intent_id)
+        if customer is not None:
+            self.payment_method_customers[payment_method_id] = customer
+        return customer
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
         self.calls.append(("get_payment_method", {"pm": payment_method_id}))

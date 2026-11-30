@@ -310,10 +310,16 @@ def _start_setup(session: Session, provider: PaymentProvider, order: Order, user
     gets the same one; the setup_intent.succeeded webhook saves the card and pays the order."""
     try:
         customer_id = _customer_id(session, provider, user)
-        setup = provider.create_setup_intent(customer_id=customer_id, idempotency_key=setup_intent_key(order.id))
+        setup = provider.create_setup_intent(
+            customer_id=customer_id,
+            idempotency_key=setup_intent_key(order.id),
+            metadata={"order_id": str(order.id), "order_number": order.number},
+        )
     except ProviderError as exc:
         log.warning("checkout.provider_error", order_id=order.id, code=exc.code)
         raise AppError("payment_provider_error", "The payment provider couldn't start the payment", status=502) from exc
+    # Kept so that expiring the abandoned order can cancel the SetupIntent too.
+    orders_repo.set_setup_intent(session, order.id, setup.id)
     log.info("checkout.setup_intent", order_id=order.id, setup_intent_id=setup.id)
     return setup.client_secret
 
@@ -379,10 +385,13 @@ SETUP_EXPIRES_AFTER = timedelta(hours=24)
 EXPIRE_BATCH = 100
 
 
-def expire_abandoned_setups(session: Session, *, now: datetime) -> int:
+def expire_abandoned_setups(session: Session, *, now: datetime, provider: PaymentProvider | None = None) -> int:
     """Cancel pending $0 trial orders whose card was never collected (the `checkout_expire_setups`
-    job). Each order is locked and re-checked, so a setup_intent.succeeded webhook racing this
-    either pays it first (and it is skipped) or finds it canceled (and flags it). Commits."""
+    job), and their SetupIntents at the provider, so the stale client_secret can't be confirmed
+    any more. Each order is locked and re-checked, so a setup_intent.succeeded webhook racing
+    this either pays it first (and it is skipped) or finds it canceled (and flags it). The
+    provider is called after the order's transaction commits; if the SetupIntent can't be
+    canceled (it succeeded meanwhile), that webhook flags it. Commits."""
     canceled = 0
     for order_id in orders_repo.abandoned_setup_orders(session, before=now - SETUP_EXPIRES_AFTER, limit=EXPIRE_BATCH):
         order = orders_repo.lock(session, order_id)
@@ -399,8 +408,14 @@ def expire_abandoned_setups(session: Session, *, now: datetime) -> int:
             before={"status": "pending"},
             after={"status": new_status, "reason": "setup_abandoned", "setup_intent_key": setup_intent_key(order.id)},
         )
+        setup_id = orders_repo.setup_intent_id(session, order.id)
         session.commit()
-        log.info("checkout.setup_expired", order_id=order.id)
+        log.info("checkout.setup_expired", order_id=order.id, setup_intent_id=setup_id)
         canceled += 1
+        if provider is not None and setup_id:
+            try:
+                provider.cancel_setup_intent(setup_id)
+            except ProviderError as exc:
+                log.warning("checkout.setup_cancel_failed", order_id=order.id, setup_intent_id=setup_id, code=exc.code)
     session.commit()
     return canceled

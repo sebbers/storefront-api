@@ -1,0 +1,185 @@
+"""Free-trial checkouts (mode "setup"): the SetupIntent carries the order in its metadata and is
+remembered on the order; an abandoned one is canceled at the provider when its order expires;
+and a trial never starts on a card that can't be charged later (payment_method.not_reusable)."""
+
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.clock import FrozenClock
+from app.handlers import payments as payment_handlers
+from app.jobs.registry import get_handler
+from app.payments.fake import FakeProvider
+from app.services import checkout as checkout_service
+from tests.factories import login, make_product, make_user
+from tests.factories.commerce import (
+    add_to_cart,
+    checkout,
+    make_fake,
+    order_row,
+    provider_override,
+    run_jobs,
+    send_webhook,
+)
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeProvider:
+    f = make_fake()
+    monkeypatch.setattr(payment_handlers, "get_provider", lambda: f)
+    return f
+
+
+@pytest.fixture
+def shop(client: TestClient, fake: FakeProvider) -> Iterator[TestClient]:
+    with provider_override(client, fake) as c:
+        yield c
+
+
+@pytest.fixture
+def buyer(shop: TestClient, db: Session) -> int:
+    user = make_user(db, email="trial@example.com", name="Tess Trial")
+    login(shop, db, user)
+    return user
+
+
+def trial_checkout(shop: TestClient, db: Session) -> Any:
+    _, price = make_product(db, name="Pro plan", amount_cents=1500, kind="recurring", interval="month", trial_days=14)
+    add_to_cart(shop, price)
+    return order_row(db, checkout(shop)["order_number"])
+
+
+def setup_succeeded(db: Session, order: Any, setup_id: str, pm: str) -> dict[str, Any]:
+    customer = db.execute(text("SELECT stripe_customer_id FROM users WHERE id = :u"), {"u": order.user_id}).scalar()
+    return {
+        "id": setup_id,
+        "object": "setup_intent",
+        "status": "succeeded",
+        "payment_method": pm,
+        "customer": customer,
+        "metadata": {"order_id": str(order.id)},
+    }
+
+
+def deliver(shop: TestClient, db: Session, fake: FakeProvider, obj: dict[str, Any]) -> None:
+    assert send_webhook(shop, fake, "setup_intent.succeeded", obj).status_code == 200
+    run_jobs(db, kinds={"process_webhook"})
+
+
+def test_setup_intent_metadata_names_the_order_and_the_order_remembers_it(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    order = trial_checkout(shop, db)
+    (_, call) = next(c for c in fake.calls if c[0] == "create_setup_intent")
+    assert call["metadata"] == {"order_id": str(order.id), "order_number": order.number}
+    assert order.setup_intent_id is not None and order.setup_intent_id.startswith("seti_fake_")
+
+
+def test_expiring_an_abandoned_trial_cancels_its_setup_intent(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    order = trial_checkout(shop, db)
+    db.execute(text("UPDATE orders SET created_at = now() - interval '25 hours' WHERE id = :id"), {"id": order.id})
+    handler = get_handler("checkout_expire_setups")
+    assert handler is not None
+    handler(db, {}, FrozenClock(datetime.now(UTC)))
+    assert order_row(db, order.number).status == "canceled"
+    assert fake.setup_intent_status(order.setup_intent_id) == "canceled"
+    assert ("cancel_setup_intent", {"id": order.setup_intent_id}) in fake.calls
+
+
+def test_a_setup_that_succeeded_just_before_expiry_is_still_canceled_here_and_flagged_by_its_webhook(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    """The provider refuses to cancel a SetupIntent that already succeeded: the expiry still
+    cancels our order (logged), and the late webhook flags it (setup_after_cancel)."""
+    order = trial_checkout(shop, db)
+    fake.confirm_setup_intent(order.setup_intent_id, "pm_card_visa")
+    db.execute(text("UPDATE orders SET created_at = now() - interval '25 hours' WHERE id = :id"), {"id": order.id})
+    assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 1
+    assert order_row(db, order.number).status == "canceled"
+    deliver(shop, db, fake, setup_succeeded(db, order, order.setup_intent_id, "pm_card_visa"))
+    reasons = db.execute(text("SELECT after->>'reason' FROM audit_log WHERE action = 'order.needs_review'"))
+    assert reasons.scalars().all() == ["setup_after_cancel"]
+
+
+def test_expiry_without_a_provider_or_a_remembered_intent_still_cancels(db: Session, buyer: int) -> None:
+    order_id = db.execute(
+        text(
+            "INSERT INTO orders (user_id, kind, subtotal_cents, total_cents, created_at)"
+            " VALUES (:u, 'checkout', 0, 0, now() - interval '2 days') RETURNING id"
+        ),
+        {"u": buyer},
+    ).scalar_one()
+    assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC)) == 1
+    status = db.execute(text("SELECT status FROM orders WHERE id = :id"), {"id": order_id}).scalar_one()
+    assert status == "canceled"
+
+
+def test_trial_does_not_start_on_a_card_attached_to_another_customer(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    order = trial_checkout(shop, db)
+    fake.payment_method_customers["pm_card_visa"] = "cus_somebody_else"
+    deliver(shop, db, fake, setup_succeeded(db, order, order.setup_intent_id, "pm_card_visa"))
+
+    after = order_row(db, order.number)
+    assert (after.status, after.paid_at) == ("failed", None)
+    assert db.execute(text("SELECT count(*) FROM subscriptions WHERE user_id = :u"), {"u": buyer}).scalar_one() == 0
+    assert db.execute(text("SELECT count(*) FROM payment_methods WHERE user_id = :u"), {"u": buyer}).scalar_one() == 0
+    reason = db.execute(text("SELECT after->>'reason' FROM audit_log WHERE action = 'order.setup_failed'")).scalar()
+    assert reason == "payment_method.not_reusable"
+    note = db.execute(text("SELECT last_error FROM webhook_events ORDER BY id DESC LIMIT 1")).scalar()
+    assert note == "setup_failed: payment_method.not_reusable"
+
+
+def test_trial_does_not_start_on_a_card_saved_for_another_account(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    other = make_user(db, email="other@example.com")
+    db.execute(
+        text(
+            "INSERT INTO payment_methods (user_id, provider, provider_payment_method_id, brand, last4)"
+            " VALUES (:u, 'fake', 'pm_card_visa', 'visa', '4242')"
+        ),
+        {"u": other},
+    )
+    order = trial_checkout(shop, db)
+    fake.confirm_setup_intent(order.setup_intent_id, "pm_card_visa")
+    deliver(shop, db, fake, setup_succeeded(db, order, order.setup_intent_id, "pm_card_visa"))
+    assert order_row(db, order.number).status == "failed"
+    assert db.execute(text("SELECT count(*) FROM subscriptions WHERE user_id = :u"), {"u": buyer}).scalar_one() == 0
+
+
+def test_trial_starts_on_the_customers_own_card(shop: TestClient, db: Session, buyer: int, fake: FakeProvider) -> None:
+    order = trial_checkout(shop, db)
+    fake.confirm_setup_intent(order.setup_intent_id, "pm_card_visa")
+    deliver(shop, db, fake, setup_succeeded(db, order, order.setup_intent_id, "pm_card_visa"))
+    assert order_row(db, order.number).status == "paid"
+    sub = db.execute(text("SELECT status, payment_method_id FROM subscriptions WHERE user_id = :u"), {"u": buyer}).one()
+    assert sub.status == "trialing" and sub.payment_method_id is not None
+
+
+def test_a_removed_card_of_the_same_customer_is_brought_back_for_the_trial(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    db.execute(
+        text(
+            "INSERT INTO payment_methods (user_id, provider, provider_payment_method_id, brand, last4, detached_at)"
+            " VALUES (:u, 'fake', 'pm_card_visa', 'visa', '0000', now())"
+        ),
+        {"u": buyer},
+    )
+    order = trial_checkout(shop, db)
+    fake.confirm_setup_intent(order.setup_intent_id, "pm_card_visa")
+    deliver(shop, db, fake, setup_succeeded(db, order, order.setup_intent_id, "pm_card_visa"))
+    assert order_row(db, order.number).status == "paid"
+    card = db.execute(
+        text("SELECT detached_at, is_default, last4 FROM payment_methods WHERE user_id = :u"), {"u": buyer}
+    ).one()
+    assert (card.detached_at, card.is_default, card.last4.strip()) == (None, True, "4242")

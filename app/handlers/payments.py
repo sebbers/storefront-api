@@ -47,6 +47,6 @@ def refunds_retry_pending(session: Session, payload: dict[str, Any], clock: Cloc
 
 @periodic("checkout_expire_setups", every_seconds=900)
 def checkout_expire_setups(session: Session, payload: dict[str, Any], clock: Clock) -> None:
-    canceled = checkout.expire_abandoned_setups(session, now=clock.now())
+    canceled = checkout.expire_abandoned_setups(session, now=clock.now(), provider=get_provider())
     if canceled:
         log.info("checkout.expired_setups", canceled=canceled)
