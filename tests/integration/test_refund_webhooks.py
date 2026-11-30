@@ -151,13 +151,13 @@ def test_webhook_that_beats_our_second_transaction_is_matched_by_metadata(
     shop: TestClient, db: Session, fake: FakeProvider, admin: CurrentUser, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The provider's webhook can arrive between provider.refund and our transaction 2. It
-    carries our refund id in metadata (StripeProvider sets it from the idempotency key)."""
+    carries our refund id in metadata (create_refund passes it to the provider)."""
     order = paid_order(shop, db, fake, amount_cents=5000)
     real_refund = fake.refund
 
     def refund_and_webhook(**kwargs: Any) -> RefundResult:
         result = real_refund(**kwargs)
-        refund_id = kwargs["idempotency_key"].split(":")[1]
+        refund_id = kwargs["metadata"]["refund_id"]
         obj = refund_object(
             db, order.id, refund_id=result.id, amount=kwargs["amount_cents"], metadata={"refund_id": refund_id}
         )

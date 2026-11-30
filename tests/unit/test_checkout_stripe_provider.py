@@ -11,7 +11,7 @@ import pytest
 import stripe
 
 from app.payments.provider import InvalidSignature, ProviderError
-from app.payments.stripe_provider import StripeProvider, metadata_for_key
+from app.payments.stripe_provider import StripeProvider
 
 WHSEC = "whsec_test_secret"
 
@@ -205,7 +205,6 @@ def test_refund(provider: StripeProvider, http: RecordingHTTP, stripe_status: st
         "payment_intent": "pi_1",
         "amount": "500",
         "metadata[idempotency_key]": "refund:3",
-        "metadata[refund_id]": "3",
     }
     assert http.last["headers"]["Idempotency-Key"] == "refund:3"
 
@@ -234,23 +233,18 @@ def test_setup_intent_without_types_uses_automatic_methods(provider: StripeProvi
     assert not any(k.startswith("payment_method_types") for k in params)
 
 
-def test_checkout_setup_intent_metadata_names_the_order(provider: StripeProvider, http: RecordingHTTP) -> None:
+def test_metadata_is_only_what_the_caller_passed(provider: StripeProvider, http: RecordingHTTP) -> None:
+    """No ids are guessed from the idempotency key any more: callers name their rows."""
     http.respond("POST", "/v1/setup_intents", {"id": "seti_2", "object": "setup_intent", "client_secret": "seti_2_s"})
     provider.create_setup_intent(customer_id="cus_1", idempotency_key="order:42:seti")
-    assert http.last["params"]["metadata[order_id]"] == "42"
-
-
-@pytest.mark.parametrize(
-    ("key", "expected"),
-    [
-        ("refund:7", {"idempotency_key": "refund:7", "refund_id": "7"}),
-        ("order:12:seti", {"idempotency_key": "order:12:seti", "order_id": "12"}),
-        ("customer:3", {"idempotency_key": "customer:3"}),
-        ("refund:abc", {"idempotency_key": "refund:abc"}),
-    ],
-)
-def test_metadata_for_key(key: str, expected: dict[str, str]) -> None:
-    assert metadata_for_key(key) == expected
+    assert {k: v for k, v in http.last["params"].items() if k.startswith("metadata")} == {
+        "metadata[idempotency_key]": "order:42:seti"
+    }
+    http.respond("POST", "/v1/refunds", {"id": "re_2", "object": "refund", "status": "succeeded"})
+    provider.refund(payment_id="pi_1", amount_cents=100, idempotency_key="refund:7")
+    assert {k: v for k, v in http.last["params"].items() if k.startswith("metadata")} == {
+        "metadata[idempotency_key]": "refund:7"
+    }
 
 
 def test_payment_method_details_and_detach(provider: StripeProvider, http: RecordingHTTP) -> None:

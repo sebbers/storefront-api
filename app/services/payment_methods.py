@@ -55,6 +55,7 @@ def create_setup_intent(session: Session, provider: PaymentProvider, user_id: in
         return provider.create_setup_intent(
             customer_id=customer_id,
             idempotency_key=f"setup:{user_id}:{request_key}",
+            metadata={"user_id": str(user_id)},
             payment_method_types=["card"],
         )
     except ProviderError as exc:

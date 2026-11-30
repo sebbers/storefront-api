@@ -99,6 +99,14 @@ def test_the_account_setup_intent_accepts_cards_only(api: TestClient, user: int,
     assert call["payment_method_types"] == ["card"]
 
 
+def test_the_account_setup_intent_names_the_user_in_its_metadata(
+    api: TestClient, user: int, fake: FakeProvider
+) -> None:
+    assert api.post(f"{BASE}/setup-intent").status_code == 201
+    (_, call) = next(c for c in fake.calls if c[0] == "create_setup_intent")
+    assert call["metadata"] == {"user_id": str(user)}
+
+
 def test_setup_intent_provider_error_is_502(api: TestClient, user: int, fake: FakeProvider) -> None:
     fake.fail_next = ProviderError("api_error", "down")
     res = api.post(f"{BASE}/setup-intent")

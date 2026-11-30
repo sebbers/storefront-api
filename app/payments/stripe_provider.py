@@ -37,25 +37,10 @@ _INTENT_STATUS: dict[str, IntentStatus] = {
 }
 
 
-def metadata_for_key(idempotency_key: str) -> dict[str, str]:
-    """Fallback metadata for a refund or SetupIntent whose caller passed none: our idempotency
-    keys name our row ("refund:<id>", "order:<id>:seti"), so the object's webhooks can still be
-    matched back to it even when they arrive before we stored the provider's id. Callers that
-    pass `metadata` (checkout's SetupIntents) get exactly what they passed, plus the key."""
-    meta = {"idempotency_key": idempotency_key}
-    match = _KEY_PATTERN.match(idempotency_key)
-    if match is not None:
-        meta[f"{match['kind']}_id"] = match["id"]
-    return meta
-
-
-_KEY_PATTERN = re.compile(r"^(?P<kind>refund|order):(?P<id>\d+)(?::[a-z]+)?$")
-
-
 def _metadata(metadata: dict[str, str] | None, idempotency_key: str) -> dict[str, str]:
-    if metadata is None:
-        return metadata_for_key(idempotency_key)
-    return {**metadata, "idempotency_key": idempotency_key}
+    """What the caller passed (our row ids: "refund_id", "order_id", "user_id"), plus the
+    idempotency key."""
+    return {**(metadata or {}), "idempotency_key": idempotency_key}
 
 
 def _str_or_none(value: Any) -> str | None:
