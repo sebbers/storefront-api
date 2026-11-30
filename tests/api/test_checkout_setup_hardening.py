@@ -15,6 +15,7 @@ from app.clock import FrozenClock
 from app.handlers import payments as payment_handlers
 from app.jobs.registry import get_handler
 from app.payments.fake import FakeProvider
+from app.payments.provider import ProviderError
 from app.services import checkout as checkout_service
 from tests.factories import login, make_product, make_user
 from tests.factories.commerce import (
@@ -93,19 +94,73 @@ def test_expiring_an_abandoned_trial_cancels_its_setup_intent(
     assert ("cancel_setup_intent", {"id": order.setup_intent_id}) in fake.calls
 
 
-def test_a_setup_that_succeeded_just_before_expiry_is_still_canceled_here_and_flagged_by_its_webhook(
+def test_a_setup_confirmed_just_before_expiry_is_left_for_its_webhook_which_starts_the_trial(
     shop: TestClient, db: Session, buyer: int, fake: FakeProvider
 ) -> None:
-    """The provider refuses to cancel a SetupIntent that already succeeded: the expiry still
-    cancels our order (logged), and the late webhook flags it (setup_after_cancel)."""
+    """The customer confirmed the SetupIntent (its webhook delayed): the provider refuses to
+    cancel it, so the expiry leaves the order pending, and the late webhook pays it."""
     order = trial_checkout(shop, db)
     fake.confirm_setup_intent(order.setup_intent_id, "pm_card_visa")
     db.execute(text("UPDATE orders SET created_at = now() - interval '25 hours' WHERE id = :id"), {"id": order.id})
+    assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 0
+    assert order_row(db, order.number).status == "pending"
+    deliver(shop, db, fake, setup_succeeded(db, order, order.setup_intent_id, "pm_card_visa"))
+    assert order_row(db, order.number).status == "paid"
+    flagged = db.execute(text("SELECT count(*) FROM audit_log WHERE action = 'order.needs_review'")).scalar_one()
+    assert flagged == 0
+
+
+def test_a_confirmation_racing_the_expiry_is_never_lost(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SetupIntent is canceled at the provider before the order: a customer confirming at
+    that moment either wins at the provider (the order stays pending for the webhook) or loses
+    (the SetupIntent is canceled, so no card was saved and the order is canceled)."""
+    order = trial_checkout(shop, db)
+    db.execute(text("UPDATE orders SET created_at = now() - interval '25 hours' WHERE id = :id"), {"id": order.id})
+    db.commit()
+    real_cancel = fake.cancel_setup_intent
+
+    def confirm_then_cancel(setup_intent_id: str) -> None:
+        fake.confirm_setup_intent(setup_intent_id, "pm_card_visa")  # the customer is just faster
+        real_cancel(setup_intent_id)
+
+    monkeypatch.setattr(fake, "cancel_setup_intent", confirm_then_cancel)
+    assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 0
+    assert order_row(db, order.number).status == "pending"
+
+
+def test_an_unreachable_provider_leaves_the_order_for_the_next_run(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = trial_checkout(shop, db)
+    db.execute(text("UPDATE orders SET created_at = now() - interval '25 hours' WHERE id = :id"), {"id": order.id})
+    db.commit()
+
+    def down(setup_intent_id: str) -> None:
+        raise ProviderError("api_connection_error", "Stripe is unreachable")
+
+    with monkeypatch.context() as m:
+        m.setattr(fake, "cancel_setup_intent", down)
+        assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 0
+    assert order_row(db, order.number).status == "pending"
     assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 1
     assert order_row(db, order.number).status == "canceled"
-    deliver(shop, db, fake, setup_succeeded(db, order, order.setup_intent_id, "pm_card_visa"))
-    reasons = db.execute(text("SELECT after->>'reason' FROM audit_log WHERE action = 'order.needs_review'"))
-    assert reasons.scalars().all() == ["setup_after_cancel"]
+    assert fake.setup_intent_status(order.setup_intent_id) == "canceled"
+
+
+def test_a_setup_intent_the_provider_no_longer_knows_still_expires_the_order(
+    shop: TestClient, db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    order = trial_checkout(shop, db)
+    db.execute(
+        text(
+            "UPDATE orders SET created_at = now() - interval '25 hours', setup_intent_id = 'seti_gone' WHERE id = :id"
+        ),
+        {"id": order.id},
+    )
+    assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 1
+    assert order_row(db, order.number).status == "canceled"
 
 
 def test_expiry_without_a_provider_or_a_remembered_intent_still_cancels(db: Session, buyer: int) -> None:
