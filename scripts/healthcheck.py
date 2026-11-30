@@ -2,6 +2,7 @@
 
     python -m scripts.healthcheck                                  # https://api.tillset.com + https://tillset.com
     python -m scripts.healthcheck --api http://localhost:8080 --web http://localhost:3000 --no-metrics-check
+    python -m scripts.healthcheck --ssr-path /products --ssr-expect 'data-testid="product-card"'
 
 Checks, each retried until --timeout (a fresh deploy can take a little while to pass Fly's own
 health check and start receiving traffic):
@@ -13,6 +14,13 @@ health check and start receiving traffic):
    over the private network. (A broken API_URL baked into the web build fails here and
    nowhere else.)
 5. API GET /metrics is 404: production serves metrics on the private port only.
+6. Only with --ssr-path: web GET <path> is 200 HTML (and contains --ssr-expect, if given).
+   Point it at a page the web server renders from API data (a Server Component calling the
+   API at its *runtime* API_URL, not through the /api rewrite): check 4 can't see a broken
+   runtime API_URL, this can. An empty --ssr-path skips it, so CI can pass a repository
+   variable that isn't set yet. Next streams Suspense content after a 200 status, so a page
+   whose API call failed can still be 200: use --ssr-expect with text that only appears when
+   the data arrived.
 
 Exits 0 when all pass, 1 otherwise, printing one line per check. Standard library only, so it
 runs anywhere Python 3.13 is (GitHub Actions, a laptop) without `uv sync`.
@@ -79,6 +87,18 @@ def json_list(res: Response) -> str | None:
     return None if isinstance(body, list) else f"expected a JSON list, got {type(body).__name__}"
 
 
+def html_containing(text: str) -> Check:
+    def check(res: Response) -> str | None:
+        reason = html(res)
+        if reason is not None:
+            return reason
+        if text and text.encode() not in res.body:
+            return f"page doesn't contain {text!r} (did the server-side API call fail?)"
+        return None
+
+    return check
+
+
 def not_found(res: Response) -> str | None:
     return None if res.status == 404 else f"status {res.status}: /metrics must not be public"
 
@@ -107,6 +127,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=180.0, help="seconds to keep retrying, in total")
     parser.add_argument("--interval", type=float, default=5.0, help="seconds between attempts")
     parser.add_argument("--no-metrics-check", action="store_true", help="skip the /metrics-is-private check")
+    parser.add_argument(
+        "--ssr-path", default="", help="web page rendered server-side from API data ('' skips the check)"
+    )
+    parser.add_argument("--ssr-expect", default="", help="text that page must contain when the API data arrived")
     args = parser.parse_args(argv)
 
     api, web = args.api.rstrip("/"), args.web.rstrip("/")
@@ -119,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
             ("web home", f"{web}/", html),
             ("web -> api proxy", f"{web}/api/v1/catalog/categories", json_list),
         ]
+        if args.ssr_path:
+            path = args.ssr_path if args.ssr_path.startswith("/") else f"/{args.ssr_path}"
+            checks.append(("web server-side -> api", f"{web}{path}", html_containing(args.ssr_expect)))
     if not args.no_metrics_check:
         checks.append(("metrics private", f"{api}/metrics", not_found))
 
