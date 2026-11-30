@@ -3,7 +3,7 @@
 # Tillset API image. One image, two Fly process groups (see fly.toml):
 #   app     uvicorn app.main:app on :8080 (the CMD below)
 #   worker  python -m app.jobs.worker
-# and the release_command (alembic upgrade head) runs in it before each deploy.
+# and the release_command (deploy/release.sh: alembic upgrade head) runs in it before each deploy.
 #
 # Fly builds it remotely (`fly deploy --remote-only`); nothing here needs a local Docker.
 
@@ -41,7 +41,11 @@ RUN groupadd --system --gid 10001 tillset \
  && useradd --system --uid 10001 --gid tillset --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin tillset
 
+# PYTHONPATH: the project isn't an installed package (package = false), so `python -m scripts.seed`
+# and friends need /app on the path from any working directory. deploy/entrypoint.sh sets the
+# same (and cds to /app) for `fly ssh console` sessions, which may not get this ENV.
 ENV PATH=/app/.venv/bin:$PATH \
+    PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=8080
@@ -53,7 +57,7 @@ COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app
 COPY scripts ./scripts
-COPY deploy/entrypoint.sh deploy/serve.py ./deploy/
+COPY deploy/entrypoint.sh deploy/release.sh deploy/serve.py ./deploy/
 
 USER tillset:tillset
 

@@ -1,5 +1,5 @@
 # The build context Fly's remote builder receives. The Dockerfile copies only app/, migrations/,
-# scripts/, alembic.ini, deploy/entrypoint.sh and the uv files; everything else stays out so
+# scripts/, alembic.ini, three files from deploy/ and the uv files; everything else stays out so
 # uploads are small and secrets in local files can never land in an image.
 .git
 .github
@@ -17,6 +17,8 @@ htmlcov
 .agent-worktrees
 .DS_Store
 tests
+deploy/tests
+deploy/bootstrap.sh
 loadtest
 docs
 notes

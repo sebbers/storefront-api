@@ -20,8 +20,20 @@ kill_timeout = "30s"
 
 [deploy]
   # Runs once per deploy in a temporary machine from the new image, before any machine is
-  # replaced. A failed migration stops the deploy and the old release keeps serving.
-  release_command = "alembic upgrade head"
+  # replaced: alembic upgrade head with lock_timeout=5s and statement_timeout=120s on the
+  # migration connection only (deploy/release.sh says why), so DDL that can't get its lock
+  # fails the deploy instead of stalling every query behind it.
+  #
+  # What the old release does meanwhile:
+  # - migration FAILS: nothing changed (one transaction per migration), the deploy stops, the
+  #   old machines keep serving.
+  # - migration SUCCEEDS: the old app machine's /readyz turns 503 (migrations_pending: the
+  #   database is ahead of its code) until the rolling deploy replaces it a few seconds later.
+  #   If the NEW machine then fails to boot, no app machine is healthy: recover with
+  #   docs/deploy.md, "Rollback" (a bad release that added a migration).
+  release_command = "/app/deploy/release.sh"
+  # A real key (Fly docs, [deploy] section), though SchemaStore's fly.toml schema lacks it.
+  # Keep it above MIGRATION_STATEMENT_TIMEOUT.
   release_command_timeout = "5m"
   # One machine per group: rolling replaces it in place (a few seconds of 502s on /api while
   # the new machine boots). bluegreen would avoid that but needs health checks on every group
@@ -80,12 +92,30 @@ kill_timeout = "30s"
     hard_limit = 50
 
   [[http_service.checks]]
-    # /readyz: database reachable and migrations at head; 503 otherwise.
+    # /readyz: database reachable and migrations at head; 503 otherwise. Note the window after
+    # a successful migration, described under [deploy].
     grace_period = "15s"
     interval = "15s"
     timeout = "5s"
     method = "GET"
     path = "/readyz"
+
+# Worker liveness, as far as Fly can see it: the worker serves its metrics on :9091 from the
+# same process, so this fails when the process is gone or wedged hard enough that the listener
+# stops answering, and it gates rolling deploys (a new worker must pass it before the deploy
+# counts as done). Fly checks don't restart machines, and a job loop that is stuck while the
+# listener thread still answers passes it: that case is caught by the queue-age alert in
+# docs/deploy.md ("Worker liveness"). Each check runs the job-queue gauges' one SELECT, hence
+# the 30s interval. Machine checks run on the machine itself, so :9091 stays private.
+[checks.worker_alive]
+  processes = ["worker"]
+  type = "http"
+  port = 9091
+  method = "get"
+  path = "/metrics"
+  grace_period = "20s"
+  interval = "30s"
+  timeout = "5s"
 
 # Fly's managed Prometheus scrapes this over the private network (6PN). Both groups serve it:
 # the worker is where most orders become paid, so most business counters move there.
