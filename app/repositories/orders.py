@@ -438,16 +438,27 @@ class DueInvoice:
     next_retry_at: datetime
 
 
-def invoices_due_for_retry(session: Session, *, now: datetime, limit: int) -> list[DueInvoice]:
-    """Open invoices whose next automatic retry is due (index invoices_retry_idx)."""
+def invoices_due_for_retry(
+    session: Session, *, now: datetime, limit: int, skip_review_reason: str | None = None
+) -> list[DueInvoice]:
+    """Open invoices whose next automatic retry is due (index invoices_retry_idx). A retry
+    already flagged invoice.needs_review with reason `skip_review_reason` (for this same
+    retry_count and next_retry_at) is left out, so it doesn't take a batch slot for good."""
     rows = session.execute(
         text(
             """
-            SELECT id, retry_count, next_retry_at FROM invoices
-             WHERE status = 'open' AND next_retry_at <= :now
-             ORDER BY next_retry_at, id LIMIT :limit
+            SELECT i.id, i.retry_count, i.next_retry_at FROM invoices i
+             WHERE i.status = 'open' AND i.next_retry_at <= :now
+               AND NOT EXISTS (
+                   SELECT 1 FROM audit_log a
+                    WHERE a.entity_type = 'invoice' AND a.entity_id = i.id
+                      AND a.action = 'invoice.needs_review' AND a.after->>'reason' = :skip_reason
+                      AND (a.after->>'retry_count')::int = i.retry_count
+                      AND (a.after->>'next_retry_at')::timestamptz = i.next_retry_at
+               )
+             ORDER BY i.next_retry_at, i.id LIMIT :limit
             """
         ),
-        {"now": now, "limit": limit},
+        {"now": now, "limit": limit, "skip_reason": skip_review_reason},
     ).all()
     return [DueInvoice(int(r.id), int(r.retry_count), r.next_retry_at.astimezone(UTC)) for r in rows]
