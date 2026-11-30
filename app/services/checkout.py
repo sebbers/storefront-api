@@ -385,7 +385,13 @@ def order_detail(session: Session, user_id: int, number: str) -> OrderDetail:
 # --- abandoned free-trial checkouts -----------------------------------------------------------
 
 SETUP_EXPIRES_AFTER = timedelta(hours=24)
+# The expiry window plus Stripe's three days of webhook retries: a confirmed SetupIntent whose
+# order is still unpaid after this lost its webhook for good.
+SETUP_REVIEW_AFTER = SETUP_EXPIRES_AFTER + timedelta(days=3)
+SETUP_REVIEW_REASON = "setup_succeeded_without_webhook"
 EXPIRE_BATCH = 100
+
+SetupOutcome = Literal["settled", "confirmed", "retry"]
 
 
 def expire_abandoned_setups(session: Session, *, now: datetime, provider: PaymentProvider | None = None) -> int:
@@ -403,13 +409,23 @@ def expire_abandoned_setups(session: Session, *, now: datetime, provider: Paymen
     re-checked (a webhook may have paid it meanwhile) and canceled. Any other provider error
     leaves the order for the next run.
 
+    A confirmed SetupIntent whose webhook still hasn't paid the order once it is
+    SETUP_REVIEW_AFTER old (Stripe stops retrying a webhook after three days) never will: the
+    order is flagged order.needs_review (reason setup_succeeded_without_webhook) for a person
+    to settle, and later runs skip it, so it doesn't cost two provider calls on every run
+    forever.
+
     Orders are paged by id, and a run walks every page: orders it has to leave pending don't
     take up a batch that newer abandoned orders then never get into. Commits."""
     canceled = 0
     after_id = 0
     while True:
         page = orders_repo.abandoned_setup_orders(
-            session, before=now - SETUP_EXPIRES_AFTER, limit=EXPIRE_BATCH, after_id=after_id
+            session,
+            before=now - SETUP_EXPIRES_AFTER,
+            limit=EXPIRE_BATCH,
+            after_id=after_id,
+            skip_review_reason=SETUP_REVIEW_REASON,
         )
         for order_id in page:
             if _expire_abandoned_setup(session, order_id, now=now, provider=provider):
@@ -421,30 +437,54 @@ def expire_abandoned_setups(session: Session, *, now: datetime, provider: Paymen
     return canceled
 
 
-def _setup_intent_settled(provider: PaymentProvider, order_id: int, setup_id: str) -> bool:
-    """Cancel the SetupIntent at the provider. True when it is canceled (now or already) or the
-    provider doesn't know it; False when the order must be left alone this run."""
+def _settle_setup_intent(provider: PaymentProvider, order_id: int, setup_id: str) -> SetupOutcome:
+    """Cancel the SetupIntent at the provider. "settled" when it is canceled (now or already)
+    or the provider doesn't know it; "confirmed" when the customer confirmed it (its webhook
+    pays the order); "retry" when the provider couldn't say (try again next run)."""
     try:
         provider.cancel_setup_intent(setup_id)
-        return True
+        return "settled"
     except ProviderError as exc:
         code = exc.code
     if code == "resource_missing":
-        return True
+        return "settled"
     if code == "setup_intent_unexpected_state":
         try:
             status = provider.get_setup_intent_status(setup_id)
         except ProviderError as exc:
             if exc.code == "resource_missing":
-                return True
+                return "settled"
             log.warning("checkout.setup_status_unknown", order_id=order_id, setup_intent_id=setup_id, code=exc.code)
-            return False
+            return "retry"
         if status == "canceled":
-            return True
+            return "settled"
         log.info("checkout.setup_cancel_refused", order_id=order_id, setup_intent_id=setup_id, code=code, status=status)
-        return False  # confirmed: its webhook pays the order
+        return "confirmed" if status == "succeeded" else "retry"
     log.warning("checkout.setup_cancel_refused", order_id=order_id, setup_intent_id=setup_id, code=code)
-    return False  # try again next run
+    return "retry"
+
+
+def _flag_missing_setup_webhook(session: Session, order_id: int, setup_id: str, *, now: datetime) -> None:
+    """The SetupIntent succeeded long enough ago that its webhook isn't coming: flag the order
+    (once; abandoned_setup_orders skips flagged orders) for a person to settle."""
+    order = orders_repo.lock(session, order_id)
+    if (
+        order is None
+        or order.status != "pending"
+        or order.created_at > now - SETUP_REVIEW_AFTER
+        or orders_repo.flagged_for_review(session, order.id, reason=SETUP_REVIEW_REASON)
+    ):
+        session.commit()
+        return
+    audit.record(
+        session,
+        action="order.needs_review",
+        entity_type="order",
+        entity_id=order.id,
+        after={"reason": SETUP_REVIEW_REASON, "setup_intent_id": setup_id, "status": order.status},
+    )
+    session.commit()
+    log.error("order.needs_review", order_id=order.id, reason=SETUP_REVIEW_REASON, setup_intent_id=setup_id)
 
 
 def _expire_abandoned_setup(
@@ -452,8 +492,12 @@ def _expire_abandoned_setup(
 ) -> bool:
     setup_id = orders_repo.setup_intent_id(session, order_id)
     session.commit()  # no transaction while calling the provider
-    if provider is not None and setup_id and not _setup_intent_settled(provider, order_id, setup_id):
-        return False
+    if provider is not None and setup_id:
+        outcome = _settle_setup_intent(provider, order_id, setup_id)
+        if outcome == "confirmed":
+            _flag_missing_setup_webhook(session, order_id, setup_id, now=now)
+        if outcome != "settled":
+            return False
     order = orders_repo.lock(session, order_id)
     if order is None or order.status != "pending" or order.total_cents != 0:
         session.commit()
