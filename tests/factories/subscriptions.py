@@ -194,16 +194,21 @@ def make_recurring(
     return product_id, price_id
 
 
-def add_card(db: Session, user_id: int, pm: str = "pm_card_visa", *, default: bool = True) -> int:
+def add_card(
+    db: Session, user_id: int, pm: str = "pm_card_visa", *, default: bool = True, created_at: datetime | None = None
+) -> int:
+    """A saved card. `created_at` defaults to the database's now(); pass the frozen test time
+    when it matters how the card's age compares with a subscription's start."""
     if default:
         db.execute(text("UPDATE payment_methods SET is_default = false WHERE user_id = :u"), {"u": user_id})
     return int(
         db.execute(
             text(
                 "INSERT INTO payment_methods (user_id, provider, provider_payment_method_id, brand, last4,"
-                " exp_month, exp_year, is_default) VALUES (:u, 'fake', :pm, 'visa', '4242', 12, 2035, :d) RETURNING id"
+                " exp_month, exp_year, is_default, created_at)"
+                " VALUES (:u, 'fake', :pm, 'visa', '4242', 12, 2035, :d, coalesce(:at, now())) RETURNING id"
             ),
-            {"u": user_id, "pm": pm, "d": default},
+            {"u": user_id, "pm": pm, "d": default, "at": created_at},
         ).scalar_one()
     )
 

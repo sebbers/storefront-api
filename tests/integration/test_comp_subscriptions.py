@@ -76,7 +76,7 @@ def test_comp_ends_through_the_scheduler_too(
 
 def test_comp_with_a_card_added_renews_normally(db: Session, fake: StrictFakeProvider) -> None:
     user, sid = comp(db)
-    add_card(db, user, "pm_card_visa")  # the customer added a card during the comp period
+    add_card(db, user, "pm_card_visa", created_at=T0 + timedelta(days=3))  # added during the comp
     end = sub_row(db, sid).current_period_end
     assert renewals.renew_subscription(db, fake, sid, now=end) == "renewed"
     (order,) = renewal_orders(db, sid)
@@ -89,7 +89,7 @@ def test_a_comp_that_was_renewed_by_card_is_dunned_like_any_paid_subscription(
     db: Session, fake: StrictFakeProvider
 ) -> None:
     user, sid = comp(db)
-    card = add_card(db, user, "pm_card_visa")
+    card = add_card(db, user, "pm_card_visa", created_at=T0 + timedelta(days=3))
     end = sub_row(db, sid).current_period_end
     assert renewals.renew_subscription(db, fake, sid, now=end) == "renewed"
     db.execute(text("UPDATE payment_methods SET detached_at = now(), is_default = false WHERE id = :id"), {"id": card})
@@ -98,6 +98,65 @@ def test_a_comp_that_was_renewed_by_card_is_dunned_like_any_paid_subscription(
     assert renewals.renew_subscription(db, fake, sid, now=next_end) == "no_payment_method"
     assert sub_row(db, sid).status == "past_due"
     assert len(emails(db, "dunning")) == 1
+
+
+def comp_with_an_older_card(db: Session, *, amount_cents: int = 1000, trial_days: int = 0) -> tuple[int, int, int]:
+    """(user, subscription, card): a comp for someone who already had a card saved from an
+    unrelated earlier purchase, so the subscription started with it as its card."""
+    user = make_user(db)
+    card = add_card(db, user, "pm_card_visa", created_at=T0 - timedelta(days=60))
+    _, price = make_recurring(db, amount_cents=amount_cents, name="Studio", trial_days=trial_days)
+    paid_order(db, user, [(price, 1)], paid_at=T0, kind="redemption", line_discounts=[amount_cents])
+    sid = int(db.execute(text("SELECT id FROM subscriptions WHERE user_id = :u"), {"u": user}).scalar_one())
+    assert sub_row(db, sid).payment_method_id == card
+    return user, sid, card
+
+
+def test_a_comp_is_not_charged_on_a_card_saved_before_it_started(db: Session, fake: StrictFakeProvider) -> None:
+    """A card on file from an earlier purchase is not consent to pay for a free month: the comp
+    ends quietly, exactly as with no card."""
+    _user, sid, _card = comp_with_an_older_card(db)
+    end = sub_row(db, sid).current_period_end
+    assert renewals.renew_subscription(db, fake, sid, now=end + timedelta(minutes=5)) == "comp_ended"
+    assert fake.calls == []
+    assert renewal_orders(db, sid) == []
+    assert sub_row(db, sid).status == "canceled"
+    assert len(emails(db, "comp_ended")) == 1 and emails(db, "dunning") == []
+
+
+def test_a_comp_renews_on_an_older_card_the_customer_chose_for_it(db: Session, fake: StrictFakeProvider) -> None:
+    from app.services import subscriptions as service
+
+    user, sid, card = comp_with_an_older_card(db)
+    other = add_card(db, user, "pm_card_mastercard", default=False, created_at=T0 - timedelta(days=30))
+    service.change_payment_method(db, user, sid, other, now=T0 + timedelta(days=2))
+    service.change_payment_method(db, user, sid, card, now=T0 + timedelta(days=3))  # explicitly picked
+    end = sub_row(db, sid).current_period_end
+    assert renewals.renew_subscription(db, fake, sid, now=end) == "renewed"
+    assert [c[1]["pm"] for c in fake.calls if c[0] == "charge_off_session"] == ["pm_card_visa"]
+
+
+def test_a_comp_renews_on_a_card_added_after_it_started_even_if_not_the_default(
+    db: Session, fake: StrictFakeProvider
+) -> None:
+    user, sid, _card = comp_with_an_older_card(db)
+    add_card(db, user, "pm_card_mastercard", default=False, created_at=T0 + timedelta(days=5))
+    end = sub_row(db, sid).current_period_end
+    assert renewals.renew_subscription(db, fake, sid, now=end) == "renewed"
+    assert [c[1]["pm"] for c in fake.calls if c[0] == "charge_off_session"] == ["pm_card_mastercard"]
+
+
+def test_no_trial_ending_charge_notice_for_a_comp_that_will_just_end(db: Session) -> None:
+    from app.services import subscriptions as service
+
+    user, sid, _card = comp_with_an_older_card(db, trial_days=14)
+    end = sub_row(db, sid).current_period_end
+    assert sub_row(db, sid).status == "trialing"
+    service.schedule(db, now=end - timedelta(days=2))
+    assert emails(db, "trial_ending") == []
+    add_card(db, user, "pm_card_mastercard", created_at=T0 + timedelta(days=5))
+    service.schedule(db, now=end - timedelta(days=2))
+    assert len(emails(db, "trial_ending")) == 1
 
 
 def test_a_paid_subscription_without_a_card_still_goes_into_dunning(db: Session, fake: StrictFakeProvider) -> None:

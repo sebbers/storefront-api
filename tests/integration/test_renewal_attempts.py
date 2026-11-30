@@ -230,6 +230,9 @@ def test_abandoned_requires_action_intent_is_canceled_before_the_retry(db: Sessi
     renewals.renew_subscription(db, fake, sid, now=FEB_28)
     (order,) = renewal_orders(db, sid)
     (old,) = payments(db, order.id)
+    # As on Stripe: the off-session 3DS decline leaves the intent in requires_payment_method,
+    # where the customer could still confirm it. It must be canceled all the same.
+    assert fake.get_payment_intent(old.provider_payment_id).status == "requires_payment_method"
 
     assert renewals.renew_subscription(db, fake, sid, now=FEB_28 + timedelta(days=1), retry_count=0) == (
         "requires_action"
@@ -276,20 +279,6 @@ def test_3ds_completed_by_webhook_renews(db: Session, fake: StrictFakeProvider) 
     deliver(db, "payment_intent.succeeded", obj, FEB_28 + timedelta(hours=1))
     assert (sub_row(db, sid).status, sub_row(db, sid).current_period_end) == ("active", MAR_31)
     assert payments_repo.pending_actions(db, [order.id]) == {}
-
-
-def test_unrecorded_attempt_older_than_the_replay_window_is_flagged_not_replayed(
-    db: Session, fake: StrictFakeProvider, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The provider forgets idempotency keys after a day, so replaying an old unrecorded attempt
-    could charge again: a person decides instead."""
-    _user, sid, _visa = subscription_on(db, "pm_card_visa")
-    renew_and_crash(db, fake, sid, monkeypatch, now=FEB_28)
-    later = FEB_28 + renewals.REPLAY_WINDOW + timedelta(minutes=1)
-    assert renewals.renew_subscription(db, fake, sid, now=later, period_end=FEB_28) == "stale"
-    assert fake.count("charge") == 1 and len([c for c in fake.calls if c[0] == "charge_off_session"]) == 1
-    flagged = db.execute(text("SELECT after FROM audit_log WHERE action = 'payment.needs_review'")).scalar_one()
-    assert flagged["reason"] == "unrecorded_charge_attempt"
 
 
 def test_processing_charge_that_failed_at_the_provider_is_settled_by_lookup(db: Session) -> None:

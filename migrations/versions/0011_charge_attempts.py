@@ -7,7 +7,10 @@ and the SetupIntent of a free-trial checkout.
   same request (same key, same card) instead of making another one on whatever card is current,
   and a webhook for the charge is tied back to the attempt. provider_payment_id is filled in
   when the result is recorded (or a webhook names it). request_key is the customer's
-  Idempotency-Key for POST /account/invoices/{id}/pay: one attempt per key.
+  Idempotency-Key for POST /account/invoices/{id}/pay: one attempt per key. abandoned_at is
+  set when we know the attempt never created an intent (the provider has none with its
+  charge_attempt_id, or rejected the request outright): it is then neither replayed nor
+  flagged, and the next run makes a fresh attempt.
 - payments.client_secret: kept for an off-session charge that needs the customer (3D Secure),
   so the account pages can hand it to stripe.confirmCardPayment.
 - invoices.retry_count / next_retry_at / first_failed_at: automatic retries of an open usage
@@ -40,6 +43,7 @@ def upgrade() -> None:
         provider_payment_id        text,
         created_at                 timestamptz NOT NULL DEFAULT now(),
         recorded_at                timestamptz,
+        abandoned_at               timestamptz,
         UNIQUE (order_id, request_key)
     );
     CREATE INDEX charge_attempts_order_idx ON charge_attempts (order_id, id DESC);

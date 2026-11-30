@@ -224,11 +224,17 @@ class ChargeAttempt:
     provider_payment_id: str | None
     created_at: datetime
     recorded_at: datetime | None
+    abandoned_at: datetime | None = None
+
+    @property
+    def unrecorded(self) -> bool:
+        """Committed before charging, but no outcome known: replay it (or settle it) first."""
+        return self.provider_payment_id is None and self.abandoned_at is None
 
 
 _ATTEMPT_COLUMNS = (
     "id, order_id, attempt, provider, provider_payment_method_id, amount_cents, currency, request_key,"
-    " provider_payment_id, created_at, recorded_at"
+    " provider_payment_id, created_at, recorded_at, abandoned_at"
 )
 
 
@@ -245,6 +251,7 @@ def _attempt(r: Row[Any]) -> ChargeAttempt:
         provider_payment_id=r.provider_payment_id,
         created_at=r.created_at,
         recorded_at=r.recorded_at,
+        abandoned_at=r.abandoned_at,
     )
 
 
@@ -343,6 +350,29 @@ def record_attempt(
         )
         == 1
     )
+
+
+def abandon_attempt(session: Session, attempt_id: int, *, now: datetime) -> bool:
+    """Mark an unrecorded attempt as one that never created an intent. False if it was
+    recorded meanwhile (a webhook named its intent) or already abandoned."""
+    return (
+        execute_count(
+            session,
+            text(
+                "UPDATE charge_attempts SET abandoned_at = :now"
+                " WHERE id = :id AND provider_payment_id IS NULL AND abandoned_at IS NULL"
+            ),
+            {"id": attempt_id, "now": now},
+        )
+        == 1
+    )
+
+
+def lock_attempt(session: Session, attempt_id: int) -> ChargeAttempt | None:
+    row = session.execute(
+        text(f"SELECT {_ATTEMPT_COLUMNS} FROM charge_attempts WHERE id = :id FOR UPDATE"), {"id": attempt_id}
+    ).one_or_none()
+    return _attempt(row) if row is not None else None
 
 
 def set_customer_id(session: Session, user_id: int, customer_id: str) -> str:

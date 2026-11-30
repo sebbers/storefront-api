@@ -463,6 +463,25 @@ def is_comp(session: Session, subscription_id: int) -> bool:
     )
 
 
+def payment_method_chosen(session: Session, subscription_id: int, payment_method_id: int) -> bool:
+    """Whether the customer picked this card for this subscription (change_payment_method's
+    audit row), as opposed to the subscription inheriting their default when it started."""
+    return bool(
+        session.execute(
+            text(
+                """
+                SELECT EXISTS (
+                         SELECT 1 FROM audit_log
+                          WHERE action = 'subscription.payment_method_changed'
+                            AND entity_type = 'subscription' AND entity_id = :sid
+                            AND (after ->> 'payment_method_id')::bigint = :pm)
+                """
+            ),
+            {"sid": subscription_id, "pm": payment_method_id},
+        ).scalar_one()
+    )
+
+
 def current_renewal_orders(session: Session, subscription_ids: list[int]) -> dict[int, int]:
     """subscription id -> the id of its renewal order for the current period, if one exists."""
     if not subscription_ids:

@@ -28,6 +28,7 @@ from app.jobs.queue import enqueue
 from app.repositories import payment_methods as pm_repo
 from app.repositories import payments as payments_repo
 from app.repositories import subscriptions as repo
+from app.repositories.payment_methods import PaymentMethod
 from app.repositories.payments import PendingAction
 from app.repositories.subscriptions import Subscription, SubscriptionView
 
@@ -121,6 +122,22 @@ def end_now(
 
 
 COMP_ENDED = "comp_ended"
+
+
+def comp_card(session: Session, sub: Subscription) -> PaymentMethod | None:
+    """The card a comp may renew on: one the customer chose for this subscription
+    (change_payment_method), else the newest card they saved after it started (the default
+    first). A card saved before the comp began is not consent to pay for it: the comp started
+    with no card asked for, and that card came from an unrelated earlier purchase
+    (docs/decisions/0008-comp-subscriptions.md)."""
+    if sub.payment_method_id is not None and repo.payment_method_chosen(session, sub.id, sub.payment_method_id):
+        chosen = pm_repo.get_for_user(session, sub.payment_method_id, sub.user_id)
+        if chosen is not None:
+            return chosen
+    for card in pm_repo.list_for_user(session, sub.user_id):  # default first, then newest
+        if card.created_at > sub.created_at:
+            return card
+    return None
 
 
 def end_comp(session: Session, sub: Subscription, *, order_id: int | None, now: datetime) -> None:
@@ -446,6 +463,12 @@ def _trial_ending_email(session: Session, subscription_id: int, trial_ends_at: d
     if v is None:
         return False
     _, amount = next_charge(v)
+    if amount and repo.is_comp(session, subscription_id):
+        sub = repo.get(session, subscription_id)
+        if sub is not None and comp_card(session, sub) is None:
+            # This comp ends quietly at the trial end (comp_ended email), nothing is charged:
+            # "your card will be charged" would be wrong.
+            return False
     return (
         enqueue_email(
             session,
