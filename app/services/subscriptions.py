@@ -26,7 +26,10 @@ from app.errors import AppError, Conflict, NotFound
 from app.events import emit
 from app.jobs.queue import enqueue
 from app.repositories import payment_methods as pm_repo
+from app.repositories import payments as payments_repo
 from app.repositories import subscriptions as repo
+from app.repositories.payment_methods import PaymentMethod
+from app.repositories.payments import PendingAction
 from app.repositories.subscriptions import Subscription, SubscriptionView
 
 log = structlog.get_logger()
@@ -98,8 +101,10 @@ def end_now(
     ended_at: datetime | None = None,
     order_id: int | None = None,
     actor_id: int | None = None,
+    email: bool = True,
 ) -> None:
-    """Move a subscription to canceled (ended_at set), email the customer, audit."""
+    """Move a subscription to canceled (ended_at set), email the customer (unless the caller
+    sends its own email), audit."""
     ended = ended_at or now
     transition(session, sub, event, reason=reason, order_id=order_id, now=now)
     repo.end(session, sub.id, ended_at=ended, canceled_at=sub.canceled_at or now, now=now)
@@ -112,7 +117,61 @@ def end_now(
         before={"status": sub.status, "current_period_end": sub.current_period_end},
         after={"status": "canceled", "reason": reason, "ended_at": ended},
     )
-    send_canceled_email(session, sub, reason=reason, ended_at=ended)
+    if email:
+        send_canceled_email(session, sub, reason=reason, ended_at=ended)
+
+
+COMP_ENDED = "comp_ended"
+
+
+def comp_card(session: Session, sub: Subscription) -> PaymentMethod | None:
+    """The card a comp may renew on: one the customer chose for this subscription
+    (change_payment_method), else the newest card they saved after it started (the default
+    first). A card saved before the comp began is not consent to pay for it: the comp started
+    with no card asked for, and that card came from an unrelated earlier purchase
+    (docs/decisions/0008-comp-subscriptions.md)."""
+    if sub.payment_method_id is not None and repo.payment_method_chosen(session, sub.id, sub.payment_method_id):
+        chosen = pm_repo.get_for_user(session, sub.payment_method_id, sub.user_id)
+        if chosen is not None:
+            return chosen
+    for card in pm_repo.list_for_user(session, sub.user_id):  # default first, then newest
+        if card.created_at > sub.created_at:
+            return card
+    return None
+
+
+def end_comp(session: Session, sub: Subscription, *, order_id: int | None, now: datetime) -> None:
+    """A comp subscription reached its period end with no card: it ends at that period end,
+    with no dunning and no "payment failed" email; the customer is invited to subscribe
+    (docs/decisions/0008-comp-subscriptions.md). In the caller's transaction."""
+    end_now(
+        session,
+        sub,
+        "period_ended_canceled",
+        reason=COMP_ENDED,
+        now=now,
+        ended_at=sub.current_period_end,
+        order_id=order_id,
+        email=False,
+    )
+    email, name = repo.user_contact(session, sub.user_id)
+    terms = repo.price_terms(session, sub.price_id)
+    enqueue_email(
+        session,
+        to=email,
+        template="comp_ended",
+        context={
+            "name": name,
+            "product_name": terms.product_name if terms else "",
+            "ended_at": sub.current_period_end.isoformat(),
+            "amount_cents": terms.amount_cents * sub.quantity if terms else 0,
+            "currency": terms.currency if terms else "USD",
+            "interval": terms.interval if terms else "month",
+            "url": f"{get_settings().app_url}/products",
+        },
+        dedupe_key=f"comp_ended:{sub.id}",
+    )
+    log.info("subscription.comp_ended", subscription_id=sub.id)
 
 
 # --- starting subscriptions from paid orders ----------------------------------------------
@@ -404,6 +463,12 @@ def _trial_ending_email(session: Session, subscription_id: int, trial_ends_at: d
     if v is None:
         return False
     _, amount = next_charge(v)
+    if amount and repo.is_comp(session, subscription_id):
+        sub = repo.get(session, subscription_id)
+        if sub is not None and comp_card(session, sub) is None:
+            # This comp ends quietly at the trial end (comp_ended email), nothing is charged:
+            # "your card will be charged" would be wrong.
+            return False
     return (
         enqueue_email(
             session,
@@ -446,6 +511,13 @@ def next_charge(v: SubscriptionView) -> tuple[datetime | None, int | None]:
 
 def list_for_user(session: Session, user_id: int) -> list[SubscriptionView]:
     return repo.list_for_user(session, user_id)
+
+
+def payment_actions(session: Session, subscription_ids: list[int]) -> dict[int, PendingAction]:
+    """subscription id -> its current period's renewal charge waiting for 3D Secure, if any."""
+    orders = repo.current_renewal_orders(session, subscription_ids)
+    actions = payments_repo.pending_actions(session, list(orders.values()))
+    return {sid: actions[oid] for sid, oid in orders.items() if oid in actions}
 
 
 def _owned(session: Session, user_id: int, subscription_id: int) -> Subscription:

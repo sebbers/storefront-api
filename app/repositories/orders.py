@@ -7,12 +7,13 @@ and never recomputed from the catalog.
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import Row, text
 from sqlalchemy.orm import Session
 
+from app.db import execute_count
 from app.domain.pricing import LineTotal, OrderTotals
 
 
@@ -314,3 +315,116 @@ def abandoned_setup_orders(session: Session, *, before: datetime, limit: int) ->
         {"before": before, "limit": limit},
     ).scalars()
     return [int(r) for r in rows]
+
+
+def set_setup_intent(session: Session, order_id: int, setup_intent_id: str) -> None:
+    """Remember a free-trial checkout's SetupIntent (so expiring the order can cancel it)."""
+    session.execute(
+        text("UPDATE orders SET setup_intent_id = :sid WHERE id = :id AND setup_intent_id IS NULL"),
+        {"sid": setup_intent_id, "id": order_id},
+    )
+
+
+def setup_intent_id(session: Session, order_id: int) -> str | None:
+    value = session.execute(text("SELECT setup_intent_id FROM orders WHERE id = :id"), {"id": order_id}).scalar()
+    return str(value) if value is not None else None
+
+
+# --- usage invoice collection ----------------------------------------------------------------
+# The retry schedule of an open usage invoice lives on the invoice (columns from migration
+# 0011). Invoices are the usage track's aggregate; these are the collection columns only, read
+# and written by app/services/invoicing.py's charge path.
+
+
+@dataclass(frozen=True)
+class InvoiceCollection:
+    invoice_id: int
+    status: str
+    retry_count: int
+    next_retry_at: datetime | None
+    first_failed_at: datetime | None
+
+
+def lock_invoice_collection(session: Session, invoice_id: int) -> InvoiceCollection | None:
+    row = session.execute(
+        text("SELECT id, status, retry_count, next_retry_at, first_failed_at FROM invoices WHERE id = :id FOR UPDATE"),
+        {"id": invoice_id},
+    ).one_or_none()
+    if row is None:
+        return None
+    return _collection(row)
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    # Retry dates are whole days after the first failure, in UTC: not the connection's zone,
+    # where adding days across a DST change would move the hour.
+    return value.astimezone(UTC) if value is not None else None
+
+
+def _collection(r: Row[Any]) -> InvoiceCollection:
+    return InvoiceCollection(int(r.id), r.status, int(r.retry_count), _utc(r.next_retry_at), _utc(r.first_failed_at))
+
+
+def invoice_collections(session: Session, invoice_ids: list[int]) -> dict[int, InvoiceCollection]:
+    if not invoice_ids:
+        return {}
+    rows = session.execute(
+        text("SELECT id, status, retry_count, next_retry_at, first_failed_at FROM invoices WHERE id = ANY(:ids)"),
+        {"ids": invoice_ids},
+    ).all()
+    return {int(r.id): _collection(r) for r in rows}
+
+
+def set_invoice_retry(
+    session: Session,
+    invoice_id: int,
+    *,
+    retry_count: int,
+    next_retry_at: datetime | None,
+    first_failed_at: datetime | None,
+) -> None:
+    session.execute(
+        text(
+            "UPDATE invoices SET retry_count = :count, next_retry_at = :next, first_failed_at = :first WHERE id = :id"
+        ),
+        {"id": invoice_id, "count": retry_count, "next": next_retry_at, "first": first_failed_at},
+    )
+
+
+def mark_invoice_uncollectible(session: Session, invoice_id: int) -> bool:
+    return (
+        execute_count(
+            session,
+            text(
+                "UPDATE invoices SET status = 'uncollectible', next_retry_at = NULL WHERE id = :id AND status = 'open'"
+            ),
+            {"id": invoice_id},
+        )
+        == 1
+    )
+
+
+def clear_invoice_retry(session: Session, invoice_id: int) -> None:
+    session.execute(text("UPDATE invoices SET next_retry_at = NULL WHERE id = :id"), {"id": invoice_id})
+
+
+@dataclass(frozen=True)
+class DueInvoice:
+    invoice_id: int
+    retry_count: int
+    next_retry_at: datetime
+
+
+def invoices_due_for_retry(session: Session, *, now: datetime, limit: int) -> list[DueInvoice]:
+    """Open invoices whose next automatic retry is due (index invoices_retry_idx)."""
+    rows = session.execute(
+        text(
+            """
+            SELECT id, retry_count, next_retry_at FROM invoices
+             WHERE status = 'open' AND next_retry_at <= :now
+             ORDER BY next_retry_at, id LIMIT :limit
+            """
+        ),
+        {"now": now, "limit": limit},
+    ).all()
+    return [DueInvoice(int(r.id), int(r.retry_count), r.next_retry_at.astimezone(UTC)) for r in rows]

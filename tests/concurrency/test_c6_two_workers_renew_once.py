@@ -200,6 +200,7 @@ def test_c6_worker_dies_between_charging_and_recording_retry_does_not_double_cha
             "succeeded",
             2,
         )
-    assert key == f"order:{order_id}:charge"
+        attempt_id = s.execute(text("SELECT id FROM charge_attempts WHERE order_id = :o"), {"o": order_id}).scalar_one()
+    assert key == f"order:{order_id}:attempt:{attempt_id}"
     charges = [c for c in fake.calls if c[0] == "charge_off_session"]
     assert len(charges) == 2  # called twice, with the same idempotency key: charged once

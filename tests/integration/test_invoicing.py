@@ -130,7 +130,8 @@ def test_run_invoices_usage_and_charges_the_default_card(
     assert fake.count("charge") == 1
     charge = [c for c in fake.calls if c[0] == "charge_off_session"]
     assert charge == [("charge_off_session", {"amount_cents": 20_345, "pm": "pm_card_visa"})]
-    assert ("charge", f"order:{order.id}:charge") in fake._by_key
+    attempt_id = db.execute(text("SELECT id FROM charge_attempts WHERE order_id = :o"), {"o": order.id}).scalar_one()
+    assert ("charge", f"order:{order.id}:attempt:{attempt_id}") in fake._by_key
 
     attached = db.execute(
         text("SELECT id, invoice_id FROM usage_events WHERE user_id = :u ORDER BY id"), {"u": user}
@@ -264,7 +265,8 @@ def test_charge_recorded_by_a_webhook_first_is_not_paid_twice(
         currency="USD",
         customer_id="cus_x",
         payment_method_id="pm_card_visa",
-        idempotency_key=invoicing.charge_key(order.id),
+        idempotency_key=f"order:{order.id}:attempt:"
+        + str(db.execute(text("SELECT id FROM charge_attempts WHERE order_id = :o"), {"o": order.id}).scalar_one()),
         metadata={},
     )
     assert invoicing.record_charge(db, fake, inv, order, replay, now=AFTER_OCT) == "charged"
@@ -689,11 +691,13 @@ def test_an_unexpected_error_recording_one_charge_does_not_stop_the_others(
     real = invoicing.record_charge
     calls: list[int] = []
 
-    def flaky(session: Session, provider: Any, invoice: Any, order: Any, result: Any, *, now: datetime) -> Any:
+    def flaky(
+        session: Session, provider: Any, invoice: Any, order: Any, result: Any, *, now: datetime, **kw: Any
+    ) -> Any:
         calls.append(invoice.user_id)
         if invoice.user_id == first:
             raise RuntimeError("bug while recording")
-        return real(session, provider, invoice, order, result, now=now)
+        return real(session, provider, invoice, order, result, now=now, **kw)
 
     monkeypatch.setattr(invoicing, "record_charge", flaky)
     summary = run(db, fake)

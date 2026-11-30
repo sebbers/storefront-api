@@ -18,12 +18,24 @@ setup_intent.succeeded without a payment method pays nothing and is flagged. The
 details come from the provider, fetched by `card_to_save` BEFORE the job locks anything: no
 provider call while holding row locks.
 
+Off-session 3D Secure: Stripe declines an off-session charge that needs authentication with a
+402 and then sends payment_intent.payment_failed with last_payment_error.code
+"authentication_required", the intent in requires_payment_method. For a renewal or usage
+invoice that is not a failure the customer can't fix: they can still confirm that intent.
+The payment is kept in requires_action, with the event's client_secret, so the account pages
+keep offering stripe.confirmCardPayment (`_reported_status`).
+
+A usage invoice charge that came back `processing` and is then failed by its webhook gets the
+same failure bookkeeping as a synchronous decline (invoicing.settle_failed_charge: the retry
+schedule starts or moves on, with its email). Renewals do the same through the scheduler
+(renewals.settle_failed_charge).
+
 Refunds: charge.refunded (each refund it lists) and refund events (charge.refund.updated,
 refund.created/updated/failed) are reconciled by services/refunds.reconcile.
 """
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from sqlalchemy.exc import IntegrityError
@@ -32,8 +44,10 @@ from sqlalchemy.orm import Session
 from app import audit
 from app.domain import order_state, payment_state
 from app.domain.payment_state import PaymentStatus
+from app.errors import Conflict, NotFound
 from app.events import emit
 from app.jobs.queue import enqueue
+from app.payments.fake import FakeProvider
 from app.payments.provider import CardDetails, PaymentProvider, WebhookEvent
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
@@ -96,7 +110,7 @@ def card_to_save(
         elif candidate and stored.type == "payment_intent.succeeded":
             payment = payments_repo.find_by_provider_id(session, payment_provider, str(obj.get("id", "")))
             order_id = payment.order_id if payment is not None else _metadata_order_id(obj)
-            if order_id is not None and orders_repo.has_recurring_items(session, order_id):
+            if order_id is not None and _saves_card(session, order_id):
                 pm = candidate
     session.commit()
     return provider.get_payment_method(pm) if pm else None
@@ -143,12 +157,24 @@ def process(
     payments_repo.mark_event_processed(session, webhook_event_id, now=now, note=note)
 
 
-def _metadata_order_id(obj: dict[str, Any]) -> int | None:
-    raw = (obj.get("metadata") or {}).get("order_id")
+def _saves_card(session: Session, order_id: int) -> bool:
+    """Only a checkout with recurring lines saves the card it was paid with. A renewal or
+    invoice was charged off-session on a card that is already saved (and may no longer be the
+    customer's choice: it must not become their default again)."""
+    order = orders_repo.get(session, order_id)
+    return order is not None and order.kind == "checkout" and orders_repo.has_recurring_items(session, order_id)
+
+
+def _metadata_int(obj: dict[str, Any], key: str) -> int | None:
+    raw = (obj.get("metadata") or {}).get(key)
     try:
         return int(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _metadata_order_id(obj: dict[str, Any]) -> int | None:
+    return _metadata_int(obj, "order_id")
 
 
 def _event_created(stored: StoredEvent) -> int | None:
@@ -165,17 +191,30 @@ def _event_amount(obj: dict[str, Any]) -> int | None:
     return None
 
 
-def _locked_payment(session: Session, obj: dict[str, Any], *, provider: str) -> Payment | None:
+def _locked_payment(session: Session, obj: dict[str, Any], *, provider: str, now: datetime) -> Payment | None:
     """The payment row for this intent, locked. If checkout created the intent but crashed
     before storing the row, it is created here from the event (metadata.order_id), with the
-    amount the event reports; `_amount_mismatch` then compares it with the order."""
+    amount the event reports; `_amount_mismatch` then compares it with the order.
+
+    The same goes for an off-session charge (a renewal or usage invoice) whose worker died
+    between charging and recording: its metadata names the order and the charge attempt, so
+    the event is matched to both (the attempt records the intent id, and the next run of the
+    renewal or invoice sees the payment instead of charging again)."""
     intent_id = str(obj.get("id", ""))
+    attempt_id = _metadata_int(obj, "charge_attempt_id")
+    attempt = payments_repo.get_attempt(session, attempt_id) if attempt_id is not None else None
+    if attempt is not None and intent_id:
+        payments_repo.record_attempt(
+            session, attempt.id, order_id=attempt.order_id, provider_payment_id=intent_id, now=now
+        )
     payment = payments_repo.lock_by_provider_id(session, provider, intent_id)
     if payment is not None:
         return payment
     order_id = _metadata_order_id(obj)
     order = orders_repo.get(session, order_id) if order_id is not None else None
     amount = _event_amount(obj)
+    if amount is None and attempt is not None and order is not None and attempt.order_id == order.id:
+        amount = attempt.amount_cents
     if order is None or not intent_id or amount is None:
         return None
     payments_repo.insert(
@@ -220,6 +259,25 @@ def _flag_for_review(session: Session, *, payment: Payment, order_id: int, reaso
     return f"needs_review: {reason}"
 
 
+OFF_SESSION_KINDS = frozenset({"renewal", "invoice"})
+
+
+def _reported_status(session: Session, obj: dict[str, Any], reported: PaymentStatus, payment: Payment) -> PaymentStatus:
+    """payment_intent.payment_failed for an off-session charge (a renewal or usage invoice)
+    that only needs the customer to authenticate is requires_action, not failed: the intent
+    can still be confirmed with its client_secret. An on-session checkout's failed 3DS is a
+    failure as before (the customer is on the page and retries there)."""
+    if reported != "failed":
+        return reported
+    error = obj.get("last_payment_error") or {}
+    if not isinstance(error, dict) or error.get("code") != "authentication_required":
+        return reported
+    order = orders_repo.get(session, payment.order_id)
+    if order is None or order.kind not in OFF_SESSION_KINDS:
+        return reported
+    return "requires_action"
+
+
 def _apply_intent_event(
     session: Session,
     obj: dict[str, Any],
@@ -231,10 +289,14 @@ def _apply_intent_event(
     card: CardDetails | None = None,
 ) -> str | None:
     """Apply one intent event. Returns a note for the webhook event when it was flagged."""
-    payment = _locked_payment(session, obj, provider=provider)
+    payment = _locked_payment(session, obj, provider=provider, now=now)
     if payment is None:
         log.warning("webhook.unknown_payment", intent_id=obj.get("id"))
         return None
+    reported = _reported_status(session, obj, reported, payment)
+    secret = obj.get("client_secret")
+    if reported == "requires_action" and isinstance(secret, str) and secret:
+        payments_repo.set_client_secret(session, payment.id, secret)  # 3DS for an off-session charge
 
     current: PaymentStatus = payment.status  # type: ignore[assignment]
     created = _event_created(stored)
@@ -304,28 +366,86 @@ def _apply_intent_event(
                 reason="paid_after_cancel",
                 detail={"event_id": stored.event_id},
             )
-        if orders_repo.has_recurring_items(session, order.id):
+        if _saves_card(session, order.id):
             _save_card(session, obj, order=order, provider=provider, card=card)
         fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
     elif new_status == "failed":
         _move_order(session, order, "payment_failed", now=now)
+        if order.kind == "invoice" and current == "processing":
+            # A charge that came back processing failed later: dun as for a synchronous decline.
+            from app.services import invoicing  # invoicing imports this module
+
+            failed_payment = payments_repo.get(session, payment.id)
+            assert failed_payment is not None
+            invoicing.settle_failed_charge(session, failed_payment, now=now)
     elif new_status == "canceled":
-        # The intent can never be paid now. A pending order is abandoned; a failed one stays
-        # failed (the diagram has no failed -> canceled arrow) and simply can't retry.
-        if order.status == "pending":
+        # The intent can never be paid now. A pending checkout is abandoned; a failed one stays
+        # failed (the diagram has no failed -> canceled arrow) and simply can't retry. A
+        # renewal or invoice order outlives its intents: the renewal job and the invoice
+        # retries cancel an abandoned 3DS intent before charging again, on the same order.
+        if order.status == "pending" and order.kind == "checkout":
             _move_order(session, order, "cancel", now=now)
     elif new_status in ("processing", "requires_action") and order.status == "failed":
         _move_order(session, order, "retry", now=now)
     return None
 
 
+def record_provider_status(
+    session: Session, provider: str, payment: Payment, reported: PaymentStatus, *, now: datetime
+) -> bool:
+    """Apply a status read from the provider (get_payment_intent, or after cancel_payment_intent)
+    to a payment row, as its webhook would: through the payment state machine, audited. For
+    the off-session retry paths, which settle an earlier attempt before charging again. Only
+    the payment row: the caller owns what happens to the order. In the caller's transaction.
+    Returns whether this call moved the payment (False: its webhook got there first)."""
+    locked = payments_repo.lock_by_provider_id(session, provider, payment.provider_payment_id)
+    if locked is None:
+        return False
+    current: PaymentStatus = locked.status  # type: ignore[assignment]
+    new_status = payment_state.next_status(current, reported)
+    if new_status == current:
+        return False
+    failed = new_status == "failed"
+    payments_repo.set_status(
+        session,
+        locked.id,
+        new_status,
+        now=now,
+        failure_code=(locked.failure_code or "payment_failed") if failed else None,
+        failure_message=locked.failure_message if failed else None,
+    )
+    audit.record(
+        session,
+        action=f"payment.{new_status}",
+        entity_type="payment",
+        entity_id=locked.id,
+        before={"status": current},
+        after={"status": new_status, "source": "provider_lookup"},
+    )
+    log.info("payment.status", payment_id=locked.id, from_status=current, to_status=new_status, source="lookup")
+    return True
+
+
 MAKE_DEFAULT_ATTEMPTS = 3
 
 
+NOT_REUSABLE = "payment_method.not_reusable"
+_UNREPORTED = object()
+
+
 def _save_card(
-    session: Session, obj: dict[str, Any], *, order: orders_repo.Order, provider: str, card: CardDetails | None
-) -> None:
-    """Save the event's card for the order's user (once) and make it their default.
+    session: Session,
+    obj: dict[str, Any],
+    *,
+    order: orders_repo.Order,
+    provider: str,
+    card: CardDetails | None,
+    check_owner: bool = False,
+) -> str | None:
+    """Save the event's card for the order's user (once) and make it their default. Returns
+    None when the card is saved (or already was), else why it can't be charged later:
+    "payment_method.not_reusable" (attached to another customer or to none, or saved for
+    another account), or "payment_method.missing".
 
     Only orders with recurring lines (or a free trial) get here, and the subscriptions track
     starts the subscription on "order.paid" with the user's default card. So the card the
@@ -335,11 +455,17 @@ def _save_card(
     pm = _payment_method_id(obj)
     if pm is None:
         log.warning("payment_method.missing", order_id=order.id, object_id=obj.get("id"))
-        return
+        return "payment_method.missing"
     if card is None or card.id != pm:
         # The job handler always fetches it first; a missing card means it was not fetched,
         # so fail and let the job retry rather than start a subscription with no card.
         raise RuntimeError(f"card details for {pm} were not fetched before processing")
+    owner = getattr(card, "customer_id", _UNREPORTED)  # a provider that can't tell: unchecked
+    customer = orders_repo.contact(session, order.user_id).stripe_customer_id
+    if check_owner and owner is not _UNREPORTED and (owner is None or owner != customer):
+        # Off-session charges only work on a card attached to the customer charged.
+        log.warning(NOT_REUSABLE, order_id=order.id, payment_method=pm, reason="customer")
+        return NOT_REUSABLE
     new_id = payments_repo.insert_payment_method(
         session,
         user_id=order.user_id,
@@ -353,12 +479,22 @@ def _save_card(
     saved_id = new_id
     if saved_id is None:
         existing = payments_repo.find_payment_method(session, pm)
-        if existing is None or existing.user_id != order.user_id or existing.detached:
-            log.warning("payment_method.not_reusable", order_id=order.id, payment_method=pm)
-            return
-        if existing.is_default:
+        if existing is None or existing.user_id != order.user_id:
+            log.warning(NOT_REUSABLE, order_id=order.id, payment_method=pm, reason="other_account")
+            return NOT_REUSABLE
+        if existing.detached:
+            payments_repo.reattach_payment_method(
+                session,
+                existing.id,
+                user_id=order.user_id,
+                brand=card.brand,
+                last4=card.last4,
+                exp_month=card.exp_month,
+                exp_year=card.exp_year,
+            )
+        elif existing.is_default:
             log.info("payment_method.already_saved", order_id=order.id)
-            return
+            return None
         saved_id = existing.id
     is_default = _make_default(session, user_id=order.user_id, payment_method_id=saved_id)
     audit.record(
@@ -375,6 +511,7 @@ def _save_card(
         },
     )
     log.info("payment_method.saved", order_id=order.id, payment_method_id=saved_id, is_default=is_default)
+    return None
 
 
 def _make_default(session: Session, *, user_id: int, payment_method_id: int) -> bool:
@@ -425,7 +562,21 @@ def _apply_setup_succeeded(
         )
         log.error("order.needs_review", order_id=order.id, reason=reason)
         return f"needs_review: {reason}"
-    _save_card(session, obj, order=order, provider=provider, card=card)
+    not_saved = _save_card(session, obj, order=order, provider=provider, card=card, check_owner=True)
+    if not_saved is not None:
+        # No card we can charge at trial end: fail the setup instead of starting a trial that
+        # can only end in dunning. The checkout's order shows `failed`; the customer starts
+        # again with another card.
+        _move_order(session, order, "payment_failed", now=now)
+        audit.record(
+            session,
+            action="order.setup_failed",
+            entity_type="order",
+            entity_id=order.id,
+            after={"reason": not_saved, "event_id": stored.event_id, "setup_intent_id": obj.get("id")},
+        )
+        log.error("checkout.setup_failed", order_id=order.id, reason=not_saved)
+        return f"setup_failed: {not_saved}"
     fulfilment.mark_order_paid(session, order, now=now, payment_id=None)
     return None
 
@@ -481,3 +632,72 @@ def _note_refund(session: Session, charge: dict[str, Any], *, provider: str) -> 
         entity_id=payment.id,
         after={"amount_refunded_cents": charge.get("amount_refunded"), "charge_id": charge.get("id")},
     )
+
+
+# --- dev: simulated provider events (FakeProvider only) -----------------------------------
+
+FakeAction = Literal["succeed", "fail", "setup_succeed"]
+
+
+def fake_card(user_id: int) -> str:
+    """A FakeProvider card of this user's own (charges like pm_card_visa): card ids are unique
+    across accounts, so a shared "pm_card_visa" would be refused as another account's card the
+    second time someone uses the demo."""
+    return f"pm_card_visa_u{user_id}"
+
+
+def fake_event_for_order(
+    session: Session, provider: FakeProvider, *, user_id: int, number: str, action: FakeAction
+) -> tuple[str, dict[str, Any]]:
+    """The event the provider would send once the customer completed (or failed) the payment
+    of their order `number` in the browser: (event type, its data.object). Updates the
+    FakeProvider's own view of the intent to match. Reads only (commits its snapshot)."""
+    order = orders_repo.find_for_user(session, number, user_id)
+    if order is None:
+        raise NotFound("order")
+    customer = orders_repo.contact(session, user_id).stripe_customer_id
+    metadata = {"order_id": str(order.id), "order_number": order.number}
+    if action == "setup_succeed":
+        setup_id = orders_repo.setup_intent_id(session, order.id)
+        session.commit()
+        if setup_id is None:
+            raise Conflict("no_setup_intent", "This order has no SetupIntent to confirm")
+        provider.confirm_setup_intent(setup_id, fake_card(user_id))
+        obj: dict[str, Any] = {
+            "id": setup_id,
+            "object": "setup_intent",
+            "status": "succeeded",
+            "customer": customer,
+            "payment_method": fake_card(user_id),
+            "metadata": metadata,
+        }
+        return SETUP_SUCCEEDED, obj
+    payment = payments_repo.latest_for_order(session, order.id)
+    session.commit()
+    if payment is None:
+        raise Conflict("no_payment_intent", "This order has no payment to complete")
+    obj = {
+        "id": payment.provider_payment_id,
+        "object": "payment_intent",
+        "amount": payment.amount_cents,
+        "currency": payment.currency.lower(),
+        "customer": customer,
+        "metadata": metadata,
+    }
+    known = provider.has_intent(payment.provider_payment_id)
+    if action == "succeed":
+        if known:
+            provider.set_intent_status(payment.provider_payment_id, "succeeded")
+        return "payment_intent.succeeded", {
+            **obj,
+            "status": "succeeded",
+            "amount_received": payment.amount_cents,
+            "payment_method": fake_card(user_id),
+        }
+    if known:
+        provider.set_intent_status(payment.provider_payment_id, "requires_payment_method")
+    return "payment_intent.payment_failed", {
+        **obj,
+        "status": "requires_payment_method",
+        "last_payment_error": {"code": "card_declined", "message": "Your card was declined."},
+    }

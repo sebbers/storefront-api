@@ -20,15 +20,12 @@ def render(context: dict[str, Any]) -> tuple[str, str, str]:
     reason = str(context.get("reason") or "")
     next_retry = context.get("next_retry_at")
     if reason == "authentication_required":
-        # There's no way to complete the bank's check for an off-session renewal from the
-        # account pages yet, so this reads like a decline: ask for another card.
-        subject = f"Your payment for {product} didn't go through"
-        problem = (
-            f"We couldn't charge {amount} for {product}: your bank asked for an extra verification"
-            " step that can't be completed for an automatic renewal."
-        )
-        ask = "Update your card (or ask your bank to allow the payment) to keep your subscription."
-        action = "Update card"
+        # The account page shows the pending payment and runs the bank's check
+        # (stripe.confirmCardPayment with the payment's client secret).
+        subject = f"Confirm your payment for {product}"
+        problem = f"Your bank needs you to confirm the {amount} payment for {product} before it can go through."
+        ask = "Confirm the payment from your account page (or switch to another card) to keep your subscription."
+        action = "Confirm payment"
     elif reason == "no_payment_method":
         subject = f"Add a card to keep {product}"
         problem = f"We couldn't renew {product} ({amount}) because there's no card on your account."

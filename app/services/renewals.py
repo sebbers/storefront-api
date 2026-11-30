@@ -10,21 +10,40 @@ holds row locks:
    orders_one_renewal_per_period makes it once per period), priced from the subscription's
    price x quantity, its remaining discount periods and current tax, with item snapshots.
    COMMIT.
-2. No transaction: charge off-session with an idempotency key derived from the order, the
-   attempt and the card ("order:<id>:charge" for the first attempt,
-   "order:<id>:charge:<n>:<provider pm id>" for dunning retry n). A worker that dies after
-   charging and before recording reruns this step with the same key and gets the same charge
-   back, never a second one (C7). The card is in the retry key because the provider rejects a
-   key replayed with different parameters: a customer who switches cards mid-retry must get a
-   fresh attempt, not an idempotency error on every rerun. While a charge for the period is
-   still `processing`, no new attempt is made.
+   Before anything is charged, step 1 also settles this period's earlier attempts:
+   - an intent that is not final (3D Secure pending, a debit `processing`) is looked up at the
+     provider first (`_verify_open_intents`): succeeded means the period is paid (recorded,
+     nothing charged), processing means wait, and any other open intent (requires_action, or
+     the requires_payment_method Stripe leaves an off-session 3DS decline in) is canceled
+     before the retry, so it can't be paid later on top of it;
+   - a `charge_attempts` row with no intent recorded means a worker charged (or was about to)
+     and died before step 3: that exact request is replayed (same key, card and amount), never
+     a new one on whatever card is current. If the replay didn't collect and the customer has
+     switched cards since, a fresh attempt on the new card follows in the same run.
+   An unrecorded attempt older than the provider's idempotency window is not replayed: the
+   provider is searched for an intent carrying its charge_attempt_id (`_resolve_unrecorded`);
+   none means it never charged (abandoned, a fresh attempt follows), one is recorded. A
+   replay the provider rejects outright (invalid_request: the old card was detached) is
+   abandoned too, so it can't block the current card.
+   A comp subscription (redeem code or admin grant, never paid by card) with no card the
+   customer added or chose since it started ends quietly here instead
+   (docs/decisions/0008-comp-subscriptions.md). Otherwise a new `charge_attempts` row
+   (attempt number, card, amount) is inserted. COMMIT.
+2. No transaction: charge off-session with the attempt's idempotency key
+   ("order:<id>:attempt:<charge attempt id>") and metadata naming the order and the attempt,
+   so a webhook that arrives before step 3 is matched to both (C7). The key is per attempt
+   row, not per card: the row stores the card, so a replay can never send different
+   parameters under the same key.
 3. ONE transaction: lock payment, order, subscription (the webhook path's lock order, so the
    two can't deadlock), re-check, and record the outcome. Success: payments row, emit
    "payment.succeeded", fulfilment.mark_order_paid (which emits "order.paid": the subscriber
    extends the period from the anchor, idempotently per order). Failure: payments row failed,
    order failed, subscription past_due with the next retry 1, 3, 5 days after the first
    failure and a dunning email each time; after the last retry the subscription is canceled.
-   Processing: the attempt is noted ("payment_processing:<payment id>:<attempt>"); if the
+   Requires action (3D Secure): recorded like a failure (past due, dunning email), and the
+   payment keeps the intent's client_secret: GET /account/subscriptions hands it to the
+   frontend (stripe.confirmCardPayment) and the payment_intent.succeeded webhook pays the
+   order. Processing: the attempt is noted ("payment_processing:<payment id>:<attempt>"); if the
    provider later fails it by webhook, the scheduler finds it and `settle_failed_charge`
    records the failure as if it had come back synchronously (dunning starts).
 
@@ -33,7 +52,8 @@ the period's single order, charge with the same idempotency key, and the second 
 finds the period already advanced and changes nothing.
 """
 
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 import structlog
@@ -48,7 +68,16 @@ from app.domain.payment_state import PaymentStatus
 from app.domain.pricing import price_lines
 from app.emails import enqueue_email
 from app.events import emit
-from app.payments.provider import ChargeResult, PaymentProvider
+from app.payments.provider import (
+    ChargeResult,
+    IntentLookup,
+    PaymentProvider,
+    ProviderError,
+    charge_attempt_key,
+    charge_metadata,
+    find_attempt_intent,
+    lookup_intent,
+)
 from app.repositories import orders as orders_repo
 from app.repositories import payment_methods as pm_repo
 from app.repositories import payments as payments_repo
@@ -56,7 +85,7 @@ from app.repositories import subscriptions as repo
 from app.repositories.payment_methods import PaymentMethod
 from app.repositories.subscriptions import OrderRef, Subscription
 from app.schemas.common import Address
-from app.services import fulfilment, tax
+from app.services import fulfilment, tax, webhooks
 from app.services import subscriptions as subs
 
 log = structlog.get_logger()
@@ -71,17 +100,10 @@ Outcome = Literal[
     "processing",
     "no_payment_method",
     "retries_exhausted",
+    "comp_ended",
     "stale",
 ]
 Mode = Literal["renew", "retry"]
-
-
-def charge_key(order_id: int, attempt: int, provider_payment_method_id: str) -> str:
-    """Attempt 0 is the renewal itself; attempt n is dunning retry n of the same order, on a
-    given card (a retry on another card is another request, so another key)."""
-    if attempt == 0:
-        return f"order:{order_id}:charge"
-    return f"order:{order_id}:charge:{attempt}:{provider_payment_method_id}"
 
 
 def processing_reason(payment_id: int, attempt: int) -> str:
@@ -113,6 +135,45 @@ def _attempt(sub: Subscription, mode: Mode) -> int:
     return 0 if mode == "renew" else sub.retry_count + 1
 
 
+@dataclass(frozen=True)
+class _Verify:
+    """Step 1 found intents for this period that are not final (3D Secure pending, a debit
+    settling): ask the provider where they stand before anything else is charged."""
+
+    subscription_id: int
+    order_id: int
+    payments: list[payments_repo.Payment]
+    attempt: int
+
+
+@dataclass(frozen=True)
+class _Charge:
+    """Step 1 committed this attempt (new, or one a crashed worker never recorded): charge it."""
+
+    subscription_id: int
+    order: OrderRef
+    user_id: int
+    attempt: payments_repo.ChargeAttempt
+    # The card the subscription would be charged on now. When a replayed attempt was on another
+    # card (the customer switched after a crash) and it didn't collect, a fresh attempt follows.
+    current_card: str | None
+    # An attempt an earlier run committed and never recorded (vs one made in this run).
+    replay: bool = False
+
+
+@dataclass(frozen=True)
+class _Resolve:
+    """Step 1 found an unrecorded attempt too old to replay (its idempotency key may have
+    expired at the provider): find what it did by its metadata before anything else."""
+
+    subscription_id: int
+    order: OrderRef
+    attempt: payments_repo.ChargeAttempt
+
+
+MAX_PASSES = 4
+
+
 def renew_subscription(
     session: Session,
     provider: PaymentProvider,
@@ -124,7 +185,38 @@ def renew_subscription(
 ) -> Outcome:
     """Renew (or retry) one subscription. `period_end` / `retry_count` come from the job
     payload and pin it to the period or retry it was enqueued for."""
-    # --- step 1: lock, re-check, order ------------------------------------------------------
+    for _ in range(MAX_PASSES):
+        plan = _prepare(session, subscription_id, now=now, period_end=period_end, retry_count=retry_count)
+        if isinstance(plan, _Verify):
+            settled = _verify_open_intents(session, provider, plan, now=now)
+            if settled is not None:
+                return settled
+            continue  # the stale intents are settled: step 1 again, from the current state
+        if isinstance(plan, _Charge):
+            charged = _charge(session, provider, plan, now=now)
+            if charged is not None:
+                return charged
+            continue  # a replayed attempt on an old card didn't collect: a fresh one follows
+        if isinstance(plan, _Resolve):
+            resolved = _resolve_unrecorded(session, provider, plan, now=now)
+            if resolved is not None:
+                return resolved
+            continue  # the old attempt is settled (it never charged, or its intent is dead)
+        return plan
+    log.error("renewal.too_many_passes", subscription_id=subscription_id)
+    return "stale"
+
+
+def _prepare(
+    session: Session,
+    subscription_id: int,
+    *,
+    now: datetime,
+    period_end: datetime | None,
+    retry_count: int | None,
+) -> "Outcome | _Verify | _Charge | _Resolve":
+    """Step 1, one transaction (committed on every return): lock, re-check, get or create the
+    period's order, and decide what step 2 charges."""
     sub = _lock_with_order(session, subscription_id)
     if sub is None:
         session.commit()
@@ -146,19 +238,33 @@ def renew_subscription(
         _cancel_at_period_end(session, sub, order, now=now)
         session.commit()
         return "canceled"
+    pm = _payment_method(session, sub)
+    comp = _is_charged_comp(session, sub)
+    if comp:
+        # A comp renews only on a card the customer added or chose since it started, never
+        # on one they happened to have saved before (docs/decisions/0008-comp-subscriptions.md).
+        pm = subs.comp_card(session, sub)
+    if pm is None and comp:
+        subs.end_comp(session, sub, order_id=order.id if order is not None else None, now=now)
+        if order is not None and order.status == "pending":
+            orders_repo.set_status(
+                session, order.id, order_state.next_status("pending", "cancel"), paid_at=None, now=now
+            )
+        session.commit()
+        return "comp_ended"
     if order is None:
         order = _create_order(session, sub, now=now)
     if order.status == "canceled":
         session.commit()
         log.error("renewal.order_canceled", subscription_id=sub.id, order_id=order.id)
         return "stale"
-    if any(p.status == "processing" for p in payments_repo.for_order(session, order.id)):
-        # A charge for this period is still settling: never start a second one. Its webhook
-        # pays the order, or fails it and the scheduler starts dunning (settle_failed_charge).
-        session.commit()
-        log.info("renewal.charge_still_processing", subscription_id=sub.id, order_id=order.id)
-        return "processing"
     attempt = _attempt(sub, mode)
+    open_payments = [p for p in payments_repo.for_order(session, order.id) if p.status in OPEN_STATUSES]
+    if open_payments:
+        # An earlier attempt for this period is still waiting (3D Secure) or settling: never
+        # start another before the provider says where it stands.
+        session.commit()
+        return _Verify(sub.id, order.id, open_payments, attempt)
     if order.total_cents == 0:
         locked = orders_repo.lock(session, order.id)
         assert locked is not None
@@ -166,33 +272,326 @@ def renew_subscription(
         subs.apply_renewal_paid(session, order.id)
         session.commit()
         return "renewed"
-    pm = _payment_method(session, sub)
+    current_card = pm.provider_payment_method_id if pm is not None else None
+    previous = payments_repo.latest_attempt(session, order.id)
+    if previous is not None and previous.unrecorded:
+        # A worker charged (or was about to) and died before recording: replay that exact
+        # request (same key, card and amount) to learn its outcome. Never a new charge first.
+        session.commit()
+        if now - previous.created_at > REPLAY_WINDOW:
+            # The provider forgets idempotency keys after a day, so a replay now could charge
+            # again: look the attempt up by its metadata instead.
+            return _Resolve(sub.id, order, previous)
+        return _Charge(sub.id, order, sub.user_id, previous, current_card, replay=True)
     if pm is None:
         outcome = _record_failure(session, sub, order, attempt=attempt, reason="no_payment_method", now=now)
         session.commit()
         return outcome
-    email, name, customer_id = pm_repo.customer(session, sub.user_id)
+    new_attempt = payments_repo.insert_attempt(
+        session,
+        order_id=order.id,
+        attempt=attempt,
+        provider=pm.provider,
+        provider_payment_method_id=pm.provider_payment_method_id,
+        amount_cents=order.total_cents,
+        currency=order.currency,
+        now=now,
+    )
+    session.commit()
+    return _Charge(sub.id, order, sub.user_id, new_attempt, current_card)
+
+
+OPEN_STATUSES = frozenset({"requires_action", "processing"})
+# Stripe keeps an idempotency key for 24 hours; replay well inside that.
+REPLAY_WINDOW = timedelta(hours=23)
+
+
+def _is_charged_comp(session: Session, sub: Subscription) -> bool:
+    """A comp subscription (redeem code or admin grant, never paid by card) with something to
+    charge at this renewal (docs/decisions/0008-comp-subscriptions.md)."""
+    if not repo.is_comp(session, sub.id):
+        return False
+    v = repo.view(session, sub.id)
+    _, amount = subs.next_charge(v) if v is not None else (None, None)
+    return bool(amount)
+
+
+def _resolve_unrecorded(
+    session: Session, provider: PaymentProvider, plan: _Resolve, *, now: datetime
+) -> Outcome | None:
+    """An attempt committed long ago whose outcome was never recorded (the worker died, or the
+    provider call failed and the job gave up). Its idempotency key may have expired, so it is
+    not replayed: the provider is searched for an intent carrying its charge_attempt_id.
+
+    - none: the attempt never created one. It is marked abandoned and the caller continues
+      with a fresh attempt.
+    - succeeded or processing: recorded like the charge's own result.
+    - anything else: canceled first if still open (it could otherwise be paid on top of the
+      next attempt), recorded as dead, and the caller continues with a fresh attempt.
+
+    Provider errors propagate (the job retries). No transaction is open while calling out."""
+    attempt = plan.attempt
+    intent = find_attempt_intent(provider, charge_attempt_id=attempt.id, order_id=attempt.order_id)
+    if intent is None:
+        if payments_repo.abandon_attempt(session, attempt.id, now=now):
+            _audit_abandoned(session, attempt, reason="no_intent_at_provider", subscription_id=plan.subscription_id)
+        session.commit()
+        return None
+    found = lookup_intent(provider, intent.id)
+    log.info("renewal.unrecorded_attempt_found", charge_attempt_id=attempt.id, intent_id=intent.id, status=found.status)
+    if found.status in ("succeeded", "processing"):
+        outcome = record_charge(
+            session,
+            provider.name,
+            plan.subscription_id,
+            attempt.order_id,
+            attempt=attempt.attempt,
+            result=ChargeResult(intent.id, found.status),
+            now=now,
+            charge_attempt_id=attempt.id,
+        )
+        session.commit()
+        return outcome
+    _record_dead_attempt(session, provider.name, attempt, intent.id, now=now)
+    session.commit()
+    return None
+
+
+def _audit_abandoned(
+    session: Session,
+    attempt: payments_repo.ChargeAttempt,
+    *,
+    reason: str,
+    subscription_id: int,
+    code: str | None = None,
+) -> None:
+    audit.record(
+        session,
+        action="charge_attempt.abandoned",
+        entity_type="order",
+        entity_id=attempt.order_id,
+        after={
+            "reason": reason,
+            "charge_attempt_id": attempt.id,
+            "subscription_id": subscription_id,
+            "attempt": attempt.attempt,
+            "attempted_at": attempt.created_at,
+            "code": code,
+        },
+    )
+    log.warning("renewal.attempt_abandoned", charge_attempt_id=attempt.id, reason=reason, code=code)
+
+
+def _record_dead_attempt(
+    session: Session, provider_name: str, attempt: payments_repo.ChargeAttempt, intent_id: str, *, now: datetime
+) -> None:
+    """An old attempt's intent that never collected and can't any more (canceled, or failed):
+    keep its payment row, tie the attempt to it, and dun for nothing (the next attempt does)."""
+    payments_repo.record_attempt(session, attempt.id, order_id=attempt.order_id, provider_payment_id=intent_id, now=now)
+    if payments_repo.find_by_provider_id(session, provider_name, intent_id) is None:
+        payments_repo.insert(
+            session,
+            order_id=attempt.order_id,
+            provider=provider_name,
+            provider_payment_id=intent_id,
+            amount_cents=attempt.amount_cents,
+            currency=attempt.currency,
+            status="canceled",
+        )
+    else:
+        payment = payments_repo.find_by_provider_id(session, provider_name, intent_id)
+        assert payment is not None
+        webhooks.record_provider_status(session, provider_name, payment, "canceled", now=now)
+
+
+def _verify_open_intents(
+    session: Session, provider: PaymentProvider, plan: _Verify, *, now: datetime
+) -> Outcome | None:
+    """Ask the provider about this period's open intents (no transaction while calling):
+
+    - succeeded (the customer completed 3DS, a debit settled; the webhook isn't here yet):
+      record it; the period is paid and nothing else is charged;
+    - processing: still settling, so wait (its webhook pays it or fails it; see
+      settle_failed_charge);
+    - anything else not final (requires_action, or the requires_payment_method Stripe leaves
+      an off-session 3DS decline in): abandoned by the customer since the last attempt, so
+      `lookup_intent` cancels it before the retry, or it could still be paid on top of it;
+    - a `processing` payment whose intent the provider reports requires_payment_method: the
+      debit failed (the webhook isn't here yet), recorded as failed for settle_failed_charge.
+
+    Returns an outcome to stop with, or None when every open intent is now final and unpaid."""
+    session.commit()
+    results: list[tuple[payments_repo.Payment, IntentLookup]] = []
+    for payment in plan.payments:
+        found = lookup_intent(provider, payment.provider_payment_id)
+        log.info(
+            "renewal.open_intent_looked_up",
+            order_id=plan.order_id,
+            payment_id=payment.id,
+            reported=found.reported,
+            status=found.status,
+        )
+        results.append((payment, found))
+
+    for payment, found in results:
+        if found.status == "succeeded":
+            outcome = record_charge(
+                session,
+                provider.name,
+                plan.subscription_id,
+                plan.order_id,
+                attempt=plan.attempt,
+                result=ChargeResult(payment.provider_payment_id, "succeeded"),
+                now=now,
+            )
+            session.commit()
+            return outcome
+
+    def debit_failed(payment: payments_repo.Payment, found: IntentLookup) -> bool:
+        return payment.status == "processing" and found.reported == "requires_payment_method"
+
+    if any(found.status == "processing" for _, found in results):
+        for payment, found in results:
+            if debit_failed(payment, found):
+                webhooks.record_provider_status(session, provider.name, payment, "failed", now=now)
+        session.commit()
+        log.info("renewal.charge_still_processing", subscription_id=plan.subscription_id, order_id=plan.order_id)
+        return "processing"
+    for payment, found in results:
+        if debit_failed(payment, found):
+            # Failed at the provider, the webhook not here yet: record it as the webhook would;
+            # the scheduler then starts dunning for it (settle_failed_charge).
+            webhooks.record_provider_status(session, provider.name, payment, "failed", now=now)
+            session.commit()
+            return "processing"
+        webhooks.record_provider_status(
+            session, provider.name, payment, "canceled" if found.status == "canceled" else "failed", now=now
+        )
+    session.commit()
+    return None
+
+
+def _charge(session: Session, provider: PaymentProvider, plan: _Charge, *, now: datetime) -> Outcome | None:
+    """Steps 2 and 3. Returns None when a replayed attempt on a card the customer has since
+    replaced didn't collect: its result is recorded, and the caller makes a fresh attempt."""
+    order, attempt = plan.order, plan.attempt
+    email, name, customer_id = pm_repo.customer(session, plan.user_id)
     session.commit()
 
     # --- step 2: charge, outside any transaction ------------------------------------------
     if not customer_id:
-        created = provider.create_customer(email=email, name=name, idempotency_key=f"customer:{sub.user_id}")
-        customer_id = pm_repo.set_customer_id(session, sub.user_id, created)
+        created = provider.create_customer(email=email, name=name, idempotency_key=f"customer:{plan.user_id}")
+        customer_id = pm_repo.set_customer_id(session, plan.user_id, created)
         session.commit()
-    result = provider.charge_off_session(
-        amount_cents=order.total_cents,
-        currency=order.currency,
-        customer_id=customer_id,
-        payment_method_id=pm.provider_payment_method_id,
-        idempotency_key=charge_key(order.id, attempt, pm.provider_payment_method_id),
-        metadata={"order_id": str(order.id), "order_number": order.number, "subscription_id": str(sub.id)},
+    try:
+        result = provider.charge_off_session(
+            amount_cents=attempt.amount_cents,
+            currency=attempt.currency,
+            customer_id=customer_id,
+            payment_method_id=attempt.provider_payment_method_id,
+            idempotency_key=charge_attempt_key(order.id, attempt.id),
+            metadata=charge_metadata(order.id, order.number, attempt.id, subscription_id=plan.subscription_id),
+        )
+    except ProviderError as exc:
+        if exc.kind != "invalid_request":
+            raise  # outcome unknown: the attempt stays unrecorded and the job's retry replays it
+        return _refused(session, plan, exc, now=now)
+    log.info(
+        "renewal.charged",
+        subscription_id=plan.subscription_id,
+        order_id=order.id,
+        attempt=attempt.attempt,
+        charge_attempt_id=attempt.id,
+        status=result.status,
     )
-    log.info("renewal.charged", subscription_id=sub.id, order_id=order.id, attempt=attempt, status=result.status)
 
     # --- step 3: record -------------------------------------------------------------------
-    outcome = record_charge(session, provider.name, sub.id, order.id, attempt=attempt, result=result, now=now)
+    superseded = attempt.provider_payment_method_id != plan.current_card and plan.current_card is not None
+    if superseded and result.status in ("failed", "requires_action"):
+        _record_superseded(session, provider.name, attempt, result, now=now)
+        session.commit()
+        return None
+    outcome = record_charge(
+        session,
+        provider.name,
+        plan.subscription_id,
+        order.id,
+        attempt=attempt.attempt,
+        result=result,
+        now=now,
+        charge_attempt_id=attempt.id,
+    )
     session.commit()
     return outcome
+
+
+def _refused(session: Session, plan: _Charge, exc: ProviderError, *, now: datetime) -> Outcome | None:
+    """The provider rejected the charge request itself (a card detached since, a bad
+    parameter): no intent exists and replaying it would be rejected again, forever. The
+    attempt is abandoned. A replay from an earlier run returns None, so the caller makes a
+    fresh attempt on the current card; a fresh attempt that is refused is a failed charge
+    (dunning, with the provider's code)."""
+    attempt = plan.attempt
+    if payments_repo.abandon_attempt(session, attempt.id, now=now):
+        _audit_abandoned(
+            session, attempt, reason="refused_by_provider", subscription_id=plan.subscription_id, code=exc.code
+        )
+    if plan.replay:
+        session.commit()
+        return None
+    orders_repo.lock(session, attempt.order_id)
+    sub = repo.lock(session, plan.subscription_id)
+    ref = repo.order_ref(session, attempt.order_id)
+    assert sub is not None and ref is not None
+    expected_attempt = 0 if sub.status in ("active", "trialing") else sub.retry_count + 1
+    if (
+        order_state.is_paid(ref.status)  # type: ignore[arg-type]
+        or not subscription_state.is_live(sub.status)
+        or sub.current_period_end != ref.period_start
+        or expected_attempt != attempt.attempt
+    ):
+        session.commit()
+        return "stale"
+    _fail_order(session, ref, failure_code=exc.code, now=now)
+    outcome = _record_failure(session, sub, ref, attempt=attempt.attempt, reason=exc.code, now=now)
+    session.commit()
+    return outcome
+
+
+def _record_superseded(
+    session: Session,
+    provider_name: str,
+    attempt: payments_repo.ChargeAttempt,
+    result: ChargeResult,
+    *,
+    now: datetime,
+) -> None:
+    """A replayed attempt on the customer's old card that didn't collect: keep its payment row
+    (an open 3DS intent is then canceled before the next charge) without dunning for it."""
+    payment = payments_repo.insert(
+        session,
+        order_id=attempt.order_id,
+        provider=provider_name,
+        provider_payment_id=result.id,
+        amount_cents=attempt.amount_cents,
+        currency=attempt.currency,
+        status=result.status,
+    )
+    if result.status == "failed":
+        payments_repo.set_status(
+            session,
+            payment.id,
+            "failed",
+            now=now,
+            failure_code=result.failure_code,
+            failure_message=result.failure_message,
+        )
+    if result.client_secret:
+        payments_repo.set_client_secret(session, payment.id, result.client_secret)
+    payments_repo.record_attempt(session, attempt.id, order_id=attempt.order_id, provider_payment_id=result.id, now=now)
+    log.info(
+        "renewal.superseded_attempt", order_id=attempt.order_id, charge_attempt_id=attempt.id, status=result.status
+    )
 
 
 def _lock_with_order(session: Session, subscription_id: int) -> Subscription | None:
@@ -318,13 +717,19 @@ def record_charge(
     attempt: int,
     result: ChargeResult,
     now: datetime,
+    charge_attempt_id: int | None = None,
 ) -> Outcome:
     """Step 3, in the caller's transaction (not committed here). Safe to run twice for the same
     charge: the payments row is keyed on the provider's id, and paying the order and advancing
-    the period are idempotent."""
+    the period are idempotent. The charge attempt (if any) is tied to the provider's intent,
+    and a 3D Secure charge keeps its client secret for the account pages."""
     ref = repo.order_ref(session, order_id)
     assert ref is not None
     reported: PaymentStatus = result.status
+    if charge_attempt_id is not None:
+        payments_repo.record_attempt(
+            session, charge_attempt_id, order_id=order_id, provider_payment_id=result.id, now=now
+        )
     payment = payments_repo.lock_by_provider_id(session, provider_name, result.id)
     if payment is None:
         payments_repo.insert(
@@ -354,6 +759,8 @@ def record_charge(
             failure_code=result.failure_code if failed else None,
             failure_message=result.failure_message if failed else None,
         )
+    if result.client_secret:
+        payments_repo.set_client_secret(session, payment.id, result.client_secret)
     order = orders_repo.lock(session, order_id)
     assert order is not None
     sub = repo.lock(session, subscription_id)

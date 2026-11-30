@@ -43,6 +43,17 @@ def charge_keys(fake: FakeProvider) -> list[str]:
     return [k for (op, k) in fake._by_key if op == "charge"]
 
 
+def attempts(db: Session, order_id: int) -> list[Any]:
+    return list(
+        db.execute(text("SELECT * FROM charge_attempts WHERE order_id = :o ORDER BY id"), {"o": order_id}).all()
+    )
+
+
+def attempt_keys(db: Session, order_id: int) -> list[str]:
+    """One idempotency key per charge attempt row: "order:<id>:attempt:<attempt id>"."""
+    return [f"order:{order_id}:attempt:{a.id}" for a in attempts(db, order_id)]
+
+
 def setup_due(
     db: Session, *, pm: str | None = "pm_card_visa", amount_cents: int = 1000, quantity: int = 1, **sub: Any
 ) -> tuple[int, int]:
@@ -88,7 +99,8 @@ def test_successful_renewal_charges_once_pays_the_order_and_extends_from_the_anc
     assert item.price_kind == "recurring" and item.delivers_license_key is False
     payment = db.execute(text("SELECT * FROM payments WHERE order_id = :o"), {"o": order.id}).one()
     assert (payment.status, payment.amount_cents, payment.provider) == ("succeeded", 2000, "fake")
-    assert charge_keys(fake) == [f"order:{order.id}:charge"]
+    assert charge_keys(fake) == attempt_keys(db, order.id)
+    assert len(charge_keys(fake)) == 1
     assert fake.count("charge") == 1
     last = sub_events(db, sid)[-1]
     assert (last.from_status, last.to_status, last.reason, last.order_id) == ("active", "active", "renewed", order.id)
@@ -265,8 +277,9 @@ def test_retries_at_1_3_5_days_then_cancel(db: Session, fake: FakeProvider) -> N
     sub = sub_row(db, sid)
     assert (sub.status, sub.ended_at) == ("canceled", first + timedelta(days=5))
     (order,) = renewal_orders(db, sid)  # one order for the period, retried
-    assert charge_keys(fake) == [f"order:{order.id}:charge"] + [
-        f"order:{order.id}:charge:{n}:pm_card_declined" for n in (1, 2, 3)
+    assert charge_keys(fake) == attempt_keys(db, order.id)
+    assert [(a.attempt, a.provider_payment_method_id) for a in attempts(db, order.id)] == [
+        (n, "pm_card_declined") for n in (0, 1, 2, 3)
     ]
     assert len(emails(db, "dunning")) == 3
     (mail,) = emails(db, "subscription_canceled")
@@ -412,7 +425,8 @@ def test_provider_error_raises_so_the_job_retries_with_the_same_key(db: Session,
     (order,) = renewal_orders(db, sid)
     assert order.status == "pending"  # committed before the charge
     assert renew(db, fake, sid, FEB_28 + timedelta(seconds=30)) == "renewed"
-    assert charge_keys(fake) == [f"order:{order.id}:charge"]
+    assert charge_keys(fake) == attempt_keys(db, order.id)
+    assert len(charge_keys(fake)) == 1
 
 
 class CrashesBeforeRecording(Exception):

@@ -195,6 +195,8 @@ def test_openapi_operation_ids(client: TestClient) -> None:
         ("POST", "/api/v1/admin/invoices/run"): "adminRunInvoices",
         ("GET", "/api/v1/admin/invoices"): "adminListInvoices",
         ("GET", "/api/v1/admin/invoices/{invoice_id}"): "adminGetInvoice",
+        ("GET", "/api/v1/account/invoices"): "listAccountInvoices",
+        ("POST", "/api/v1/account/invoices/{invoice_id}/pay"): "payAccountInvoice",
     }
 
 
