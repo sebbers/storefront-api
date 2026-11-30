@@ -365,6 +365,26 @@ def test_setup_intent_with_explicit_metadata_and_cancel(provider: StripeProvider
     assert http.last["path"] == "/v1/setup_intents/seti_3/cancel"
 
 
+def test_cancel_of_an_already_canceled_setup_intent_and_its_status(
+    provider: StripeProvider, http: RecordingHTTP
+) -> None:
+    """Stripe refuses to cancel a canceled SetupIntent with setup_intent_unexpected_state, the
+    same code as for a succeeded one; its status tells the two apart."""
+    error = {
+        "error": {
+            "type": "invalid_request_error",
+            "code": "setup_intent_unexpected_state",
+            "message": "You cannot cancel this SetupIntent because it has a status of canceled.",
+        }
+    }
+    http.respond("POST", "/v1/setup_intents/seti_4/cancel", error, status=400)
+    with pytest.raises(ProviderError) as refused:
+        provider.cancel_setup_intent("seti_4")
+    assert refused.value.code == "setup_intent_unexpected_state"
+    http.respond("GET", "/v1/setup_intents/seti_4", {"id": "seti_4", "object": "setup_intent", "status": "canceled"})
+    assert provider.get_setup_intent_status("seti_4") == "canceled"
+
+
 def test_payment_method_customer(provider: StripeProvider, http: RecordingHTTP) -> None:
     card = {"brand": "visa", "last4": "4242", "exp_month": 12, "exp_year": 2030}
     http.respond(

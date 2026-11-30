@@ -391,47 +391,85 @@ def expire_abandoned_setups(session: Session, *, now: datetime, provider: Paymen
     any more.
 
     The SetupIntent is canceled FIRST, outside any transaction. If the provider says it can't
-    be (setup_intent_unexpected_state: the customer confirmed it, maybe moments ago, and its
-    setup_intent.succeeded webhook is on the way or delayed), the order is left pending for
-    that webhook to pay: the customer completed checkout and gets their trial. Only once the
-    SetupIntent is canceled (or the provider doesn't know it) is the order locked, re-checked
-    (a webhook may have paid it meanwhile) and canceled. Any other provider error leaves the
-    order for the next run. Commits."""
+    be (setup_intent_unexpected_state), its status says why: already canceled (an earlier run
+    canceled it and then failed before the order, or someone canceled it at the provider)
+    counts as done; anything else (succeeded: the customer confirmed it, maybe moments ago,
+    and its setup_intent.succeeded webhook is on the way or delayed) leaves the order pending
+    for that webhook to pay: the customer completed checkout and gets their trial. Only once
+    the SetupIntent is canceled (or the provider doesn't know it) is the order locked,
+    re-checked (a webhook may have paid it meanwhile) and canceled. Any other provider error
+    leaves the order for the next run.
+
+    Orders are paged by id, and a run walks every page: orders it has to leave pending don't
+    take up a batch that newer abandoned orders then never get into. Commits."""
     canceled = 0
-    for order_id in orders_repo.abandoned_setup_orders(session, before=now - SETUP_EXPIRES_AFTER, limit=EXPIRE_BATCH):
-        setup_id = orders_repo.setup_intent_id(session, order_id)
-        session.commit()  # no transaction while calling the provider
-        if provider is not None and setup_id:
-            try:
-                provider.cancel_setup_intent(setup_id)
-            except ProviderError as exc:
-                if exc.code != "resource_missing":
-                    level = "info" if exc.code == "setup_intent_unexpected_state" else "warning"
-                    getattr(log, level)(
-                        "checkout.setup_cancel_refused", order_id=order_id, setup_intent_id=setup_id, code=exc.code
-                    )
-                    continue  # confirmed (its webhook pays the order), or try again next run
-        order = orders_repo.lock(session, order_id)
-        if order is None or order.status != "pending" or order.total_cents != 0:
-            session.commit()
-            continue
-        new_status = order_state.next_status("pending", "cancel")
-        orders_repo.set_status(session, order.id, new_status, paid_at=None, now=now)
-        audit.record(
-            session,
-            action=f"order.{new_status}",
-            entity_type="order",
-            entity_id=order.id,
-            before={"status": "pending"},
-            after={
-                "status": new_status,
-                "reason": "setup_abandoned",
-                "setup_intent_key": setup_intent_key(order.id),
-                "setup_intent_id": setup_id,
-            },
+    after_id = 0
+    while True:
+        page = orders_repo.abandoned_setup_orders(
+            session, before=now - SETUP_EXPIRES_AFTER, limit=EXPIRE_BATCH, after_id=after_id
         )
-        session.commit()
-        log.info("checkout.setup_expired", order_id=order.id, setup_intent_id=setup_id)
-        canceled += 1
+        for order_id in page:
+            if _expire_abandoned_setup(session, order_id, now=now, provider=provider):
+                canceled += 1
+        if len(page) < EXPIRE_BATCH:
+            break
+        after_id = page[-1]
     session.commit()
     return canceled
+
+
+def _setup_intent_settled(provider: PaymentProvider, order_id: int, setup_id: str) -> bool:
+    """Cancel the SetupIntent at the provider. True when it is canceled (now or already) or the
+    provider doesn't know it; False when the order must be left alone this run."""
+    try:
+        provider.cancel_setup_intent(setup_id)
+        return True
+    except ProviderError as exc:
+        code = exc.code
+    if code == "resource_missing":
+        return True
+    if code == "setup_intent_unexpected_state":
+        try:
+            status = provider.get_setup_intent_status(setup_id)
+        except ProviderError as exc:
+            if exc.code == "resource_missing":
+                return True
+            log.warning("checkout.setup_status_unknown", order_id=order_id, setup_intent_id=setup_id, code=exc.code)
+            return False
+        if status == "canceled":
+            return True
+        log.info("checkout.setup_cancel_refused", order_id=order_id, setup_intent_id=setup_id, code=code, status=status)
+        return False  # confirmed: its webhook pays the order
+    log.warning("checkout.setup_cancel_refused", order_id=order_id, setup_intent_id=setup_id, code=code)
+    return False  # try again next run
+
+
+def _expire_abandoned_setup(
+    session: Session, order_id: int, *, now: datetime, provider: PaymentProvider | None
+) -> bool:
+    setup_id = orders_repo.setup_intent_id(session, order_id)
+    session.commit()  # no transaction while calling the provider
+    if provider is not None and setup_id and not _setup_intent_settled(provider, order_id, setup_id):
+        return False
+    order = orders_repo.lock(session, order_id)
+    if order is None or order.status != "pending" or order.total_cents != 0:
+        session.commit()
+        return False
+    new_status = order_state.next_status("pending", "cancel")
+    orders_repo.set_status(session, order.id, new_status, paid_at=None, now=now)
+    audit.record(
+        session,
+        action=f"order.{new_status}",
+        entity_type="order",
+        entity_id=order.id,
+        before={"status": "pending"},
+        after={
+            "status": new_status,
+            "reason": "setup_abandoned",
+            "setup_intent_key": setup_intent_key(order.id),
+            "setup_intent_id": setup_id,
+        },
+    )
+    session.commit()
+    log.info("checkout.setup_expired", order_id=order.id, setup_intent_id=setup_id)
+    return True

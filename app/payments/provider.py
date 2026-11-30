@@ -214,7 +214,15 @@ class PaymentProvider(Protocol):
     ) -> SetupIntent: ...
 
     def cancel_setup_intent(self, setup_intent_id: str) -> None:
-        """Cancel a SetupIntent that will never be confirmed (an abandoned free-trial checkout)."""
+        """Cancel a SetupIntent that will never be confirmed (an abandoned free-trial checkout).
+        Like Stripe, ProviderError("setup_intent_unexpected_state") when it can't be canceled
+        because it is final: succeeded, or already canceled (get_setup_intent_status tells
+        which)."""
+        ...
+
+    def get_setup_intent_status(self, setup_intent_id: str) -> str:
+        """The SetupIntent's current status at the provider ("requires_payment_method",
+        "succeeded", "canceled", ...). ProviderError("resource_missing") if it doesn't know it."""
         ...
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails: ...

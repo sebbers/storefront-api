@@ -290,6 +290,13 @@ class StripeProvider:
         except stripe.StripeError as exc:
             raise _provider_error(exc) from exc
 
+    def get_setup_intent_status(self, setup_intent_id: str) -> str:
+        try:
+            intent = self._client.v1.setup_intents.retrieve(setup_intent_id)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        return str(intent.status)
+
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
         try:
             pm = self._client.v1.payment_methods.retrieve(payment_method_id)

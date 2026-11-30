@@ -249,9 +249,16 @@ class FakeProvider:
         status = self._setup_intents.get(setup_intent_id)
         if status is None:
             raise ProviderError("resource_missing", f"No such setup_intent: {setup_intent_id}")
-        if status == "succeeded":
-            raise ProviderError("setup_intent_unexpected_state", "This SetupIntent has already succeeded")
+        if status in ("succeeded", "canceled"):  # like Stripe: a final SetupIntent can't be canceled
+            raise ProviderError("setup_intent_unexpected_state", f"This SetupIntent has a status of {status}")
         self._setup_intents[setup_intent_id] = "canceled"
+
+    def get_setup_intent_status(self, setup_intent_id: str) -> str:
+        self.calls.append(("get_setup_intent_status", {"id": setup_intent_id}))
+        status = self._setup_intents.get(setup_intent_id)
+        if status is None:
+            raise ProviderError("resource_missing", f"No such setup_intent: {setup_intent_id}")
+        return status
 
     def setup_intent_status(self, setup_intent_id: str) -> str | None:
         return self._setup_intents.get(setup_intent_id)

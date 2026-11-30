@@ -298,9 +298,10 @@ def contact(session: Session, user_id: int) -> Contact:
     return Contact(row.email, row.name, row.stripe_customer_id)
 
 
-def abandoned_setup_orders(session: Session, *, before: datetime, limit: int) -> list[int]:
+def abandoned_setup_orders(session: Session, *, before: datetime, limit: int, after_id: int = 0) -> list[int]:
     """Pending $0 checkout orders (free trials waiting for their SetupIntent) created before
-    `before`, with no payment: the card was never collected."""
+    `before`, with no payment: the card was never collected. Keyset-paged by id (`after_id`:
+    the last id of the previous page), so rows a run has to skip don't hide the ones after."""
     rows = session.execute(
         text(
             """
@@ -308,11 +309,12 @@ def abandoned_setup_orders(session: Session, *, before: datetime, limit: int) ->
              WHERE o.status = 'pending' AND o.kind = 'checkout' AND o.total_cents = 0
                AND o.created_at < :before
                AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id)
-             ORDER BY o.created_at, o.id
+               AND o.id > :after_id
+             ORDER BY o.id
              LIMIT :limit
             """
         ),
-        {"before": before, "limit": limit},
+        {"before": before, "limit": limit, "after_id": after_id},
     ).scalars()
     return [int(r) for r in rows]
 
