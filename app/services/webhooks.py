@@ -23,7 +23,7 @@ refund.created/updated/failed) are reconciled by services/refunds.reconcile.
 """
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from sqlalchemy.exc import IntegrityError
@@ -32,8 +32,10 @@ from sqlalchemy.orm import Session
 from app import audit
 from app.domain import order_state, payment_state
 from app.domain.payment_state import PaymentStatus
+from app.errors import Conflict, NotFound
 from app.events import emit
 from app.jobs.queue import enqueue
+from app.payments.fake import FakeProvider
 from app.payments.provider import CardDetails, PaymentProvider, WebhookEvent
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
@@ -589,3 +591,72 @@ def _note_refund(session: Session, charge: dict[str, Any], *, provider: str) -> 
         entity_id=payment.id,
         after={"amount_refunded_cents": charge.get("amount_refunded"), "charge_id": charge.get("id")},
     )
+
+
+# --- dev: simulated provider events (FakeProvider only) -----------------------------------
+
+FakeAction = Literal["succeed", "fail", "setup_succeed"]
+
+
+def fake_card(user_id: int) -> str:
+    """A FakeProvider card of this user's own (charges like pm_card_visa): card ids are unique
+    across accounts, so a shared "pm_card_visa" would be refused as another account's card the
+    second time someone uses the demo."""
+    return f"pm_card_visa_u{user_id}"
+
+
+def fake_event_for_order(
+    session: Session, provider: FakeProvider, *, user_id: int, number: str, action: FakeAction
+) -> tuple[str, dict[str, Any]]:
+    """The event the provider would send once the customer completed (or failed) the payment
+    of their order `number` in the browser: (event type, its data.object). Updates the
+    FakeProvider's own view of the intent to match. Reads only (commits its snapshot)."""
+    order = orders_repo.find_for_user(session, number, user_id)
+    if order is None:
+        raise NotFound("order")
+    customer = orders_repo.contact(session, user_id).stripe_customer_id
+    metadata = {"order_id": str(order.id), "order_number": order.number}
+    if action == "setup_succeed":
+        setup_id = orders_repo.setup_intent_id(session, order.id)
+        session.commit()
+        if setup_id is None:
+            raise Conflict("no_setup_intent", "This order has no SetupIntent to confirm")
+        provider.confirm_setup_intent(setup_id, fake_card(user_id))
+        obj: dict[str, Any] = {
+            "id": setup_id,
+            "object": "setup_intent",
+            "status": "succeeded",
+            "customer": customer,
+            "payment_method": fake_card(user_id),
+            "metadata": metadata,
+        }
+        return SETUP_SUCCEEDED, obj
+    payment = payments_repo.latest_for_order(session, order.id)
+    session.commit()
+    if payment is None:
+        raise Conflict("no_payment_intent", "This order has no payment to complete")
+    obj = {
+        "id": payment.provider_payment_id,
+        "object": "payment_intent",
+        "amount": payment.amount_cents,
+        "currency": payment.currency.lower(),
+        "customer": customer,
+        "metadata": metadata,
+    }
+    known = provider.has_intent(payment.provider_payment_id)
+    if action == "succeed":
+        if known:
+            provider.set_intent_status(payment.provider_payment_id, "succeeded")
+        return "payment_intent.succeeded", {
+            **obj,
+            "status": "succeeded",
+            "amount_received": payment.amount_cents,
+            "payment_method": fake_card(user_id),
+        }
+    if known:
+        provider.set_intent_status(payment.provider_payment_id, "requires_payment_method")
+    return "payment_intent.payment_failed", {
+        **obj,
+        "status": "requires_payment_method",
+        "last_payment_error": {"code": "card_declined", "message": "Your card was declined."},
+    }

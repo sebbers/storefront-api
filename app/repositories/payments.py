@@ -510,6 +510,14 @@ def insert_event(session: Session, *, provider: str, event_id: str, type: str, p
     return int(row) if row is not None else None
 
 
+def event_row_id(session: Session, *, provider: str, event_id: str) -> int | None:
+    value = session.execute(
+        text("SELECT id FROM webhook_events WHERE provider = :provider AND event_id = :event_id"),
+        {"provider": provider, "event_id": event_id},
+    ).scalar()
+    return int(value) if value is not None else None
+
+
 def get_event(session: Session, webhook_event_id: int) -> StoredEvent | None:
     """Read without locking (to decide what to fetch from the provider before locking)."""
     row = session.execute(

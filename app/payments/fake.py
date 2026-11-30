@@ -173,6 +173,9 @@ class FakeProvider:
             )
         return self.set_intent_status(payment_intent_id, "canceled")
 
+    def has_intent(self, payment_intent_id: str) -> bool:
+        return payment_intent_id in self._intents
+
     def set_intent_status(self, payment_intent_id: str, status: IntentStatus) -> PaymentIntent:
         """Test/dev hook: what the provider would do on its own (3DS completed, debit settled)."""
         intent = replace(self._intents[payment_intent_id], status=status)
