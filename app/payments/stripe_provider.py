@@ -75,8 +75,20 @@ def _intent(intent: Any) -> PaymentIntent:
 
 
 def _provider_error(exc: stripe.StripeError) -> ProviderError:
+    """Stripe's error as ours. An InvalidRequestError (400/404: a detached card, a bad
+    parameter) means Stripe refused the request and created nothing; an idempotency error
+    (the key was used with other parameters) says nothing about whether money moved."""
     code = exc.code or type(exc).__name__
-    return ProviderError(str(code), exc.user_message or str(exc) or "Stripe request failed")
+    invalid = isinstance(exc, stripe.InvalidRequestError) and not isinstance(exc, stripe.IdempotencyError)
+    invalid = invalid and code != "idempotency_key_in_use"
+    return ProviderError(
+        str(code),
+        exc.user_message or str(exc) or "Stripe request failed",
+        kind="invalid_request" if invalid else "other",
+    )
+
+
+_SEARCH_TERM = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 
 
 class StripeProvider:
@@ -132,6 +144,23 @@ class StripeProvider:
         except stripe.StripeError as exc:
             raise _provider_error(exc) from exc
         return _intent(intent)
+
+    def find_payment_intents(self, *, metadata_key: str, metadata_value: str) -> list[PaymentIntent]:
+        """Stripe's search API (eventually consistent, about a minute behind writes: callers
+        only search for attempts made long before)."""
+        if not (_SEARCH_TERM.match(metadata_key) and _SEARCH_TERM.match(metadata_value)):
+            raise ValueError("metadata search terms must be plain identifiers")
+        found: list[PaymentIntent] = []
+        params: dict[str, Any] = {"query": f"metadata['{metadata_key}']:'{metadata_value}'", "limit": 100}
+        try:
+            while True:
+                page = self._client.v1.payment_intents.search(params=cast(Any, params))
+                found.extend(_intent(i) for i in page.data)
+                if not page.has_more or not page.next_page:
+                    return found
+                params = {**params, "page": page.next_page}
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
 
     def cancel_payment_intent(self, payment_intent_id: str) -> PaymentIntent:
         try:

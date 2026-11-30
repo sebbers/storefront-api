@@ -31,11 +31,20 @@ class InvalidSignature(Exception):
     pass
 
 
+ProviderErrorKind = Literal["invalid_request", "other"]
+
+
 class ProviderError(Exception):
-    def __init__(self, code: str, message: str):
+    """A provider call that didn't complete. `kind` is "invalid_request" when the provider
+    rejected the request itself (Stripe's InvalidRequestError other than an idempotency
+    error: a detached card, a bad parameter), so no object was created and nothing moved;
+    "other" when the outcome is unknown (network, outage, rate limit, idempotency_error)."""
+
+    def __init__(self, code: str, message: str, *, kind: ProviderErrorKind = "other"):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.kind: ProviderErrorKind = kind
 
 
 IntentStatus = Literal["requires_payment_method", "requires_action", "processing", "succeeded", "canceled"]
@@ -93,24 +102,59 @@ class WebhookEvent:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
-def lookup_intent_status(provider: "PaymentProvider", payment_intent_id: str) -> IntentStatus:
-    """Where an earlier attempt's intent stands, canceling it first if it still waits for the
-    customer (an abandoned 3D Secure step), so it can't be paid on top of a new attempt. An
-    intent the provider doesn't know (resource_missing: e.g. the in-memory FakeProvider after
-    a dev restart) never collected anything and counts as canceled. Other provider errors
-    propagate: the caller's job retries."""
+# Intent statuses that need nothing from us: final, or still settling at the bank.
+SETTLED_OR_SETTLING: frozenset[IntentStatus] = frozenset({"succeeded", "canceled", "processing"})
+
+
+@dataclass(frozen=True)
+class IntentLookup:
+    """Where an earlier attempt's intent stands. `reported` is what the provider said before we
+    did anything; `status` is where it stands now (after canceling it, if we did)."""
+
+    reported: IntentStatus
+    status: IntentStatus
+
+
+def lookup_intent(provider: "PaymentProvider", payment_intent_id: str) -> IntentLookup:
+    """Look an earlier attempt's intent up, canceling it first if it isn't final and isn't
+    settling, so it can't be paid later on top of a new attempt. That covers an abandoned 3D
+    Secure step in either shape: `requires_action`, and the `requires_payment_method` Stripe
+    leaves an off-session charge in after its 402 authentication_required (the customer can
+    still confirm that intent with its client_secret), as well as a declined intent the
+    customer could retry with another card. An intent the provider doesn't know
+    (resource_missing: e.g. the in-memory FakeProvider after a dev restart) never collected
+    anything and counts as canceled. Other provider errors propagate: the caller's job retries."""
     try:
-        status = provider.get_payment_intent(payment_intent_id).status
+        reported = provider.get_payment_intent(payment_intent_id).status
     except ProviderError as exc:
         if exc.code == "resource_missing":
-            return "canceled"
+            return IntentLookup("canceled", "canceled")
         raise
-    if status != "requires_action":
-        return status
+    if reported in SETTLED_OR_SETTLING:
+        return IntentLookup(reported, reported)
     try:
-        return provider.cancel_payment_intent(payment_intent_id).status
+        return IntentLookup(reported, provider.cancel_payment_intent(payment_intent_id).status)
     except ProviderError:
-        return provider.get_payment_intent(payment_intent_id).status  # it moved meanwhile
+        return IntentLookup(reported, provider.get_payment_intent(payment_intent_id).status)  # it moved meanwhile
+
+
+def find_attempt_intent(provider: "PaymentProvider", *, charge_attempt_id: int, order_id: int) -> PaymentIntent | None:
+    """The intent an off-session charge attempt created, found by its metadata (every attempt
+    carries charge_metadata), or None if it created none. For an attempt whose outcome was
+    never recorded and whose idempotency key has expired, so it can't be replayed safely. A
+    succeeded intent wins if (against the one-key-per-attempt rule) there are several."""
+    found = [
+        i
+        for i in provider.find_payment_intents(metadata_key="charge_attempt_id", metadata_value=str(charge_attempt_id))
+        if i.metadata.get("order_id") == str(order_id)
+    ]
+    found.sort(key=lambda i: i.status != "succeeded")
+    return found[0] if found else None
+
+
+def lookup_intent_status(provider: "PaymentProvider", payment_intent_id: str) -> IntentStatus:
+    """`lookup_intent(...).status`: where the intent stands after canceling it if it was open."""
+    return lookup_intent(provider, payment_intent_id).status
 
 
 class PaymentProvider(Protocol):
@@ -144,10 +188,16 @@ class PaymentProvider(Protocol):
         """The intent's current status, straight from the provider (not from webhooks)."""
         ...
 
+    def find_payment_intents(self, *, metadata_key: str, metadata_value: str) -> list[PaymentIntent]:
+        """Intents whose metadata[metadata_key] == metadata_value (Stripe's search API). Used to
+        settle an off-session attempt whose outcome we never recorded once its idempotency key
+        has expired: an empty list means the attempt never created an intent."""
+        ...
+
     def cancel_payment_intent(self, payment_intent_id: str) -> PaymentIntent:
-        """Cancel an intent nobody will complete (an abandoned 3D Secure step), so it can't be
-        paid later on top of a newer attempt. ProviderError if it can't be canceled any more
-        (it succeeded meanwhile): the caller re-reads it."""
+        """Cancel an intent nobody will complete (an abandoned 3D Secure step, a declined one),
+        so it can't be paid later on top of a newer attempt. ProviderError if it can't be
+        canceled any more (it succeeded meanwhile): the caller re-reads it."""
         ...
 
     def refund(

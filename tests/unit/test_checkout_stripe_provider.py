@@ -35,7 +35,10 @@ class RecordingHTTP(stripe.HTTPClient):
         path = urlparse(url).path
         raw = post_data.decode() if isinstance(post_data, bytes) else (post_data or "")
         params = {k: v[0] for k, v in parse_qs(raw).items()}
-        self.requests.append({"method": method.upper(), "path": path, "headers": dict(headers or {}), "params": params})
+        query = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+        self.requests.append(
+            {"method": method.upper(), "path": path, "headers": dict(headers or {}), "params": params, "query": query}
+        )
         status, body = self.responses[(method.upper(), path)]
         return json.dumps(body), status, {"request-id": "req_test"}
 
@@ -372,3 +375,77 @@ def test_payment_method_customer(provider: StripeProvider, http: RecordingHTTP) 
         "GET", "/v1/payment_methods/pm_3", {"id": "pm_3", "object": "payment_method", "card": card, "customer": None}
     )
     assert provider.get_payment_method("pm_3").customer_id is None
+
+
+def test_find_payment_intents_searches_metadata_and_follows_pages(
+    provider: StripeProvider, http: RecordingHTTP
+) -> None:
+    pages = iter(
+        [
+            {
+                "object": "search_result",
+                "data": [intent("pi_a", "canceled", 700, metadata={"charge_attempt_id": "12", "order_id": "4"})],
+                "has_more": True,
+                "next_page": "page_2",
+                "url": "/v1/payment_intents/search",
+            },
+            {
+                "object": "search_result",
+                "data": [intent("pi_b", "succeeded", 700, metadata={"charge_attempt_id": "12", "order_id": "4"})],
+                "has_more": False,
+                "next_page": None,
+                "url": "/v1/payment_intents/search",
+            },
+        ]
+    )
+    original = http.request
+
+    def paged(method: str, url: str, headers: Any, post_data: Any = None, **kw: Any) -> tuple[str, int, dict[str, str]]:
+        http.respond("GET", "/v1/payment_intents/search", next(pages))
+        return original(method, url, headers, post_data, **kw)
+
+    http.request = paged  # type: ignore[method-assign]
+    found = provider.find_payment_intents(metadata_key="charge_attempt_id", metadata_value="12")
+    assert [(i.id, i.status) for i in found] == [("pi_a", "canceled"), ("pi_b", "succeeded")]
+    first, second = http.requests
+    assert first["query"]["query"] == "metadata['charge_attempt_id']:'12'"
+    assert second["query"]["page"] == "page_2"
+
+
+def test_find_payment_intents_refuses_anything_but_plain_terms(provider: StripeProvider) -> None:
+    with pytest.raises(ValueError):
+        provider.find_payment_intents(metadata_key="charge_attempt_id", metadata_value="1' OR status:'succeeded")
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "kind"),
+    [
+        (
+            400,
+            {"error": {"type": "invalid_request_error", "code": "resource_missing", "message": "No such pm"}},
+            "invalid_request",
+        ),
+        (
+            400,
+            {"error": {"type": "idempotency_error", "message": "Keys can only be used with the same parameters"}},
+            "other",
+        ),
+        (500, {"error": {"type": "api_error", "message": "Something went wrong"}}, "other"),
+    ],
+)
+def test_provider_errors_say_whether_the_request_was_refused(
+    provider: StripeProvider, http: RecordingHTTP, status: int, body: dict[str, Any], kind: str
+) -> None:
+    """Only a refused request (invalid_request) proves nothing was created: an idempotency
+    error or an outage says nothing about whether money moved."""
+    http.respond("POST", "/v1/payment_intents", body, status)
+    with pytest.raises(ProviderError) as exc:
+        provider.charge_off_session(
+            amount_cents=900,
+            currency="USD",
+            customer_id="cus_1",
+            payment_method_id="pm_1",
+            idempotency_key="order:1:attempt:1",
+            metadata={},
+        )
+    assert exc.value.kind == kind

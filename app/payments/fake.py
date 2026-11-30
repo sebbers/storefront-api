@@ -2,7 +2,11 @@
 
 - The same idempotency key returns the same object instead of charging again.
 - Payment method ids decide outcomes: "pm_card_visa" succeeds, "pm_card_declined" fails with
-  card_declined, "pm_card_authentication_required" needs 3DS (requires_action).
+  card_declined, "pm_card_authentication_required" needs 3DS. As on Stripe, an off-session
+  charge that needs 3DS is declined with authentication_required (ChargeResult
+  requires_action, with the client_secret) and its intent is left in
+  `requires_payment_method`, where the customer can still confirm it.
+- `find_payment_intents` searches intents by metadata, like Stripe's search API.
 - Intents remember their status: `get_payment_intent` reads it, `cancel_payment_intent` cancels
   one that isn't final, and `set_intent_status` lets a test (or the dev endpoints) play the
   customer completing 3D Secure or a bank settling a debit.
@@ -146,7 +150,9 @@ class FakeProvider:
                 self._intents[pid] = PaymentIntent(pid, secret, "requires_payment_method", amount_cents, meta)
                 return ChargeResult(pid, "failed", "card_declined", "Your card was declined.")
             if payment_method_id == "pm_card_authentication_required":
-                self._intents[pid] = PaymentIntent(pid, secret, "requires_action", amount_cents, meta)
+                # Stripe's 402 authentication_required leaves the intent here, not in
+                # requires_action; confirmCardPayment(client_secret) can still complete it.
+                self._intents[pid] = PaymentIntent(pid, secret, "requires_payment_method", amount_cents, meta)
                 return ChargeResult(
                     pid, "requires_action", "authentication_required", "3D Secure required.", client_secret=secret
                 )
@@ -163,10 +169,14 @@ class FakeProvider:
             raise ProviderError("resource_missing", f"No such payment_intent: {payment_intent_id}")
         return intent
 
+    def find_payment_intents(self, *, metadata_key: str, metadata_value: str) -> list[PaymentIntent]:
+        self.calls.append(("find_payment_intents", {metadata_key: metadata_value}))
+        return [i for i in self._intents.values() if i.metadata.get(metadata_key) == metadata_value]
+
     def cancel_payment_intent(self, payment_intent_id: str) -> PaymentIntent:
         self.calls.append(("cancel_payment_intent", {"id": payment_intent_id}))
         intent = self.get_payment_intent(payment_intent_id)
-        if intent.status in ("succeeded", "processing"):
+        if intent.status in ("succeeded", "processing", "canceled"):
             raise ProviderError(
                 "payment_intent_unexpected_state",
                 f"This PaymentIntent's status is {intent.status}: it can't be canceled",
