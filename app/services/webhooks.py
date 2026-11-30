@@ -349,6 +349,40 @@ def _apply_intent_event(
     return None
 
 
+def record_provider_status(
+    session: Session, provider: str, payment: Payment, reported: PaymentStatus, *, now: datetime
+) -> None:
+    """Apply a status read from the provider (get_payment_intent, or after cancel_payment_intent)
+    to a payment row, as its webhook would: through the payment state machine, audited. For
+    the off-session retry paths, which settle an earlier attempt before charging again. Only
+    the payment row: the caller owns what happens to the order. In the caller's transaction."""
+    locked = payments_repo.lock_by_provider_id(session, provider, payment.provider_payment_id)
+    if locked is None:
+        return
+    current: PaymentStatus = locked.status  # type: ignore[assignment]
+    new_status = payment_state.next_status(current, reported)
+    if new_status == current:
+        return
+    failed = new_status == "failed"
+    payments_repo.set_status(
+        session,
+        locked.id,
+        new_status,
+        now=now,
+        failure_code=(locked.failure_code or "payment_failed") if failed else None,
+        failure_message=locked.failure_message if failed else None,
+    )
+    audit.record(
+        session,
+        action=f"payment.{new_status}",
+        entity_type="payment",
+        entity_id=locked.id,
+        before={"status": current},
+        after={"status": new_status, "source": "provider_lookup"},
+    )
+    log.info("payment.status", payment_id=locked.id, from_status=current, to_status=new_status, source="lookup")
+
+
 MAKE_DEFAULT_ATTEMPTS = 3
 
 

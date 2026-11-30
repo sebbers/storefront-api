@@ -76,7 +76,7 @@ from app.repositories import subscriptions as repo
 from app.repositories.payment_methods import PaymentMethod
 from app.repositories.subscriptions import OrderRef, Subscription
 from app.schemas.common import Address
-from app.services import fulfilment, tax
+from app.services import fulfilment, tax, webhooks
 from app.services import subscriptions as subs
 
 log = structlog.get_logger()
@@ -349,7 +349,7 @@ def _verify_open_intents(
     if any(status == "processing" for _, status in results):
         for payment, status in results:
             if status == "requires_payment_method" and payment.status == "processing":
-                _settle_payment(session, provider.name, payment, "failed", now=now)
+                webhooks.record_provider_status(session, provider.name, payment, "failed", now=now)
         session.commit()
         log.info("renewal.charge_still_processing", subscription_id=plan.subscription_id, order_id=plan.order_id)
         return "processing"
@@ -357,40 +357,14 @@ def _verify_open_intents(
         if payment.status == "processing" and status == "requires_payment_method":
             # Failed at the provider, the webhook not here yet: record it as the webhook would;
             # the scheduler then starts dunning for it (settle_failed_charge).
-            _settle_payment(session, provider.name, payment, "failed", now=now)
+            webhooks.record_provider_status(session, provider.name, payment, "failed", now=now)
             session.commit()
             return "processing"
-        _settle_payment(session, provider.name, payment, "canceled" if status == "canceled" else "failed", now=now)
+        webhooks.record_provider_status(
+            session, provider.name, payment, "canceled" if status == "canceled" else "failed", now=now
+        )
     session.commit()
     return None
-
-
-def _settle_payment(
-    session: Session, provider_name: str, payment: payments_repo.Payment, reported: str, *, now: datetime
-) -> None:
-    locked = payments_repo.lock_by_provider_id(session, provider_name, payment.provider_payment_id)
-    if locked is None:
-        return
-    current: PaymentStatus = locked.status  # type: ignore[assignment]
-    new_status = payment_state.next_status(current, reported)  # type: ignore[arg-type]
-    if new_status == current:
-        return
-    payments_repo.set_status(
-        session,
-        locked.id,
-        new_status,
-        now=now,
-        failure_code=locked.failure_code if new_status == "failed" else None,
-        failure_message=locked.failure_message if new_status == "failed" else None,
-    )
-    audit.record(
-        session,
-        action=f"payment.{new_status}",
-        entity_type="payment",
-        entity_id=locked.id,
-        before={"status": current},
-        after={"status": new_status, "source": "provider_lookup"},
-    )
 
 
 def _charge(session: Session, provider: PaymentProvider, plan: _Charge, *, now: datetime) -> Outcome | None:

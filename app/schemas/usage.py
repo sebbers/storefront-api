@@ -6,6 +6,8 @@ from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from app.schemas.subscriptions import PaymentActionOut
+
 Aggregation = Literal["sum", "max", "count"]
 InvoiceStatus = Literal["draft", "open", "paid", "void", "uncollectible"]
 
@@ -256,3 +258,33 @@ class InvoiceDetailOut(InvoiceSummaryOut):
     events_count: int
     lines: list[InvoiceLineOut]
     order: InvoiceOrderOut | None
+
+
+class AccountInvoiceOut(BaseModel):
+    """A usage invoice as its customer sees it."""
+
+    id: int
+    period: str = Field(description="Calendar month billed, YYYY-MM (UTC)")
+    period_start: datetime
+    period_end: datetime
+    status: Literal["open", "paid", "void", "uncollectible"]
+    subtotal_cents: int
+    tax_cents: int
+    total_cents: int
+    currency: str
+    order_number: str | None
+    finalized_at: datetime | None
+    next_retry_at: datetime | None = Field(description="When the next automatic charge attempt is due (open only)")
+    payable: bool = Field(description="POST /account/invoices/{id}/pay can charge it (open or uncollectible)")
+    payment_action: PaymentActionOut | None = Field(
+        default=None, description="Set when the last charge needs the customer to authenticate (3D Secure)"
+    )
+
+
+class PayInvoiceOut(BaseModel):
+    outcome: Literal["charged", "payment_failed", "requires_action", "processing"] = Field(
+        description="requires_action: confirm `invoice.payment_action.client_secret` with stripe.confirmCardPayment"
+    )
+    failure_code: str | None
+    failure_message: str | None
+    invoice: AccountInvoiceOut
