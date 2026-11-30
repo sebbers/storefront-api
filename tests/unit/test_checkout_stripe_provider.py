@@ -218,6 +218,22 @@ def test_setup_intent(provider: StripeProvider, http: RecordingHTTP) -> None:
     assert http.last["params"]["metadata[idempotency_key]"] == "setup:1"
 
 
+def test_setup_intent_restricted_to_cards(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/setup_intents", {"id": "seti_5", "object": "setup_intent", "client_secret": "s"})
+    provider.create_setup_intent(customer_id="cus_1", idempotency_key="setup:1:k", payment_method_types=["card"])
+    params = http.last["params"]
+    assert params["payment_method_types[0]"] == "card"
+    assert not any(k.startswith("automatic_payment_methods") for k in params)  # Stripe refuses both
+
+
+def test_setup_intent_without_types_uses_automatic_methods(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/setup_intents", {"id": "seti_6", "object": "setup_intent", "client_secret": "s"})
+    provider.create_setup_intent(customer_id="cus_1", idempotency_key="order:9:seti")
+    params = http.last["params"]
+    assert params["automatic_payment_methods[enabled]"] == "true"
+    assert not any(k.startswith("payment_method_types") for k in params)
+
+
 def test_checkout_setup_intent_metadata_names_the_order(provider: StripeProvider, http: RecordingHTTP) -> None:
     http.respond("POST", "/v1/setup_intents", {"id": "seti_2", "object": "setup_intent", "client_secret": "seti_2_s"})
     provider.create_setup_intent(customer_id="cus_1", idempotency_key="order:42:seti")

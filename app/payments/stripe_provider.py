@@ -268,17 +268,25 @@ class StripeProvider:
         return RefundResult(str(refund.id), mapped)
 
     def create_setup_intent(
-        self, *, customer_id: str, idempotency_key: str, metadata: dict[str, str] | None = None
+        self,
+        *,
+        customer_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str] | None = None,
+        payment_method_types: list[str] | None = None,
     ) -> SetupIntent:
+        params: dict[str, Any] = {
+            "customer": customer_id,
+            "usage": "off_session",
+            "metadata": _metadata(metadata, idempotency_key),
+        }
+        if payment_method_types is not None:
+            params["payment_method_types"] = payment_method_types  # instead of automatic methods
+        else:
+            params["automatic_payment_methods"] = {"enabled": True}
         try:
             intent = self._client.v1.setup_intents.create(
-                params={
-                    "customer": customer_id,
-                    "usage": "off_session",
-                    "automatic_payment_methods": {"enabled": True},
-                    "metadata": _metadata(metadata, idempotency_key),
-                },
-                options={"idempotency_key": idempotency_key},
+                params=cast(Any, params), options={"idempotency_key": idempotency_key}
             )
         except stripe.StripeError as exc:
             raise _provider_error(exc) from exc

@@ -236,14 +236,17 @@ class FakeProvider:
         return result
 
     def create_setup_intent(
-        self, *, customer_id: str, idempotency_key: str, metadata: dict[str, str] | None = None
+        self,
+        *,
+        customer_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str] | None = None,
+        payment_method_types: list[str] | None = None,
     ) -> SetupIntent:
-        self.calls.append(
-            (
-                "create_setup_intent",
-                {"customer_id": customer_id, "idempotency_key": idempotency_key, "metadata": metadata},
-            )
-        )
+        call: dict[str, Any] = {"customer_id": customer_id, "idempotency_key": idempotency_key, "metadata": metadata}
+        if payment_method_types is not None:
+            call["payment_method_types"] = payment_method_types
+        self.calls.append(("create_setup_intent", call))
 
         def make() -> SetupIntent:
             sid = self._id("seti")
