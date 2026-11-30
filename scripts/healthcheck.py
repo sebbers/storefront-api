@@ -14,7 +14,8 @@ health check and start receiving traffic):
    over the private network. (A broken API_URL baked into the web build fails here and
    nowhere else.)
 5. API GET /metrics is 404: production serves metrics on the private port only.
-6. Only with --ssr-path: web GET <path> is 200 HTML (and contains --ssr-expect, if given).
+6. Only with --ssr-path: web GET <path> is 200 and contains --ssr-expect (200 HTML, if no
+   --ssr-expect is given).
    Point it at a page the web server renders from API data (a Server Component calling the
    API at its *runtime* API_URL, not through the /api rewrite): check 4 can't see a broken
    runtime API_URL, this can. An empty --ssr-path skips it, so CI can pass a repository
@@ -87,12 +88,16 @@ def json_list(res: Response) -> str | None:
     return None if isinstance(body, list) else f"expected a JSON list, got {type(body).__name__}"
 
 
-def html_containing(text: str) -> Check:
+def rendered(text: str) -> Check:
+    """200 and containing `text`; without `text`, 200 HTML. Any content type passes when `text`
+    is given, so a JSON route handler that calls the API server-side works as well as a page."""
+
     def check(res: Response) -> str | None:
-        reason = html(res)
-        if reason is not None:
-            return reason
-        if text and text.encode() not in res.body:
+        if not text:
+            return html(res)
+        if res.status != 200:
+            return f"status {res.status}"
+        if text.encode() not in res.body:
             return f"page doesn't contain {text!r} (did the server-side API call fail?)"
         return None
 
@@ -145,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if args.ssr_path:
             path = args.ssr_path if args.ssr_path.startswith("/") else f"/{args.ssr_path}"
-            checks.append(("web server-side -> api", f"{web}{path}", html_containing(args.ssr_expect)))
+            checks.append(("web server-side -> api", f"{web}{path}", rendered(args.ssr_expect)))
     if not args.no_metrics_check:
         checks.append(("metrics private", f"{api}/metrics", not_found))
 

@@ -128,3 +128,18 @@ def test_ready_rejects_non_json() -> None:
         healthcheck.ready(healthcheck.Response(200, "application/json", json.dumps({"status": "ready"}).encode()))
         is None
     )
+
+
+def test_ssr_check_accepts_a_json_route_handler(
+    site: tuple[str, dict[str, Route]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    # e.g. a Route Handler that fetches API_URL/readyz server-side and returns what it got.
+    base, routes = site
+    routes["/healthz/api"] = (200, "application/json", b'{"api":{"status":"ready"}}')
+    assert run(base, "--ssr-path", "/healthz/api", "--ssr-expect", '"status":"ready"') == 0
+
+
+def test_ssr_check_without_expect_requires_html(site: tuple[str, dict[str, Route]]) -> None:
+    base, routes = site
+    routes["/healthz/api"] = (200, "application/json", b"{}")
+    assert run(base, "--ssr-path", "/healthz/api") == 1
