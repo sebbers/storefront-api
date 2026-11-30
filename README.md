@@ -13,7 +13,13 @@ The backend for Storefront: a store for digital products and subscriptions, buil
 
 ## How it's built
 
-Built with coding agents working from the spec, with me reviewing every change. The spec's correctness requirements (C1–C10) each have a test, and the concurrency tests race real parallel database connections. [docs/ROADMAP.md](docs/ROADMAP.md) still shows the original plan to hand-write the core; that plan was dropped.
+Built in one day (November 29, 2026) by about 100 coding agents that I orchestrated, using the method in [agent-workflow](https://github.com/sebbers/agent-workflow):
+
+- **Foundation first:** I wrote the complete schema and the shared core (job queue, auth core, payment-provider interface, events, audit, extension points) before any agent started, so parallel work never fought over migrations or shared files.
+- **Parallel tracks:** three stages of 4 to 9 tracks each, every track in its own git worktree with fenced file ownership ([ownership.toml](ownership.toml), checked by `agentflow`).
+- **Review on every track:** a builder, then a skeptical read-only reviewer, a fixer, and a fresh verifier; an integrator merged the tracks with the full suite run after each merge.
+
+The reviewers caught real bugs in every round, including an account-takeover path through a surviving email-change token, a deadlock between $0 checkouts sharing a discount code, and a renewal that could charge two different cards after a crash. The spec's correctness requirements (C1–C10) each have a test, and the concurrency tests race real parallel database connections. I designed the system and directed the work; the code was written by agents and checked by reviewer agents and the test suite. [docs/ROADMAP.md](docs/ROADMAP.md) still shows the original plan to hand-write the core; that plan was dropped.
 
 **Status:** backend complete: catalog, accounts with GitHub sign-in, cart and Stripe checkout (with trials), license keys, refunds, a subscription renewal engine with dunning, discounts and redeem codes, sales tax, usage-based billing, a double-entry ledger with daily reconciliation, A/B experiments, admin operations, GraphQL, OpenTelemetry and Prometheus. 2,000+ tests, including the spec's correctness requirements C1–C10 with real concurrency tests.
 
