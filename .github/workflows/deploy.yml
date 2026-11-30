@@ -1,0 +1,122 @@
+name: Deploy
+
+# Deploys tillset-api to Fly.io after CI passes on main. workflow_run fires when the CI
+# workflow (ci.yml, `name: CI`) finishes; the job runs only if it succeeded, for a push to
+# main, and deploys exactly the commit CI tested (head_sha), not whatever main is by now.
+# Run it by hand from the Actions tab too (workflow_dispatch), for example to redeploy; that
+# runs only for main (a feature branch picked in "Run workflow" is refused: it would skip CI
+# and run its migrations against production). docs/deploy.md also asks for a deployment-branch
+# rule (main only) on the `production` environment, so the token can't be used from elsewhere.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+# One deploy at a time; a newer one waits instead of cancelling a deploy mid-flight. This
+# serializes runs but doesn't order them: see the "Still the tip of main?" step.
+concurrency:
+  group: deploy-tillset-api
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://api.tillset.com/readyz
+    timeout-minutes: 20
+    env:
+      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
+
+      # CI runs finish in any order. Push A then B; if B's CI finishes first, B deploys, and
+      # A's run would then deploy older code over it (silently, unless B added a migration).
+      # So deploy only a commit that is still the tip of main; the run for the newer commit
+      # deploys that one. (If the newer commit's CI fails, nothing deploys until main is fixed:
+      # fix forward, or run this workflow by hand on main.)
+      - name: Still the tip of main?
+        id: tip
+        run: |
+          tip="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ -z "$tip" ]; then
+            echo "::error title=Deploy::could not read refs/heads/main from origin"
+            exit 1
+          fi
+          if [ "$tip" = "$DEPLOY_SHA" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Deploy skipped::${DEPLOY_SHA::12} is no longer the tip of main (${tip::12}); the run for the newer commit deploys it."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The deploy tooling's own tests (entrypoint, release command, dual-stack server, smoke
+      # check, fly.toml invariants). They live in deploy/tests, outside CI's testpaths, until
+      # ci.yml runs them too. No database needed.
+      - uses: astral-sh/setup-uv@v6
+        if: steps.tip.outputs.deploy == 'true'
+        with:
+          enable-cache: true
+      - name: Deploy tooling tests
+        if: steps.tip.outputs.deploy == 'true'
+        run: uv sync --locked && uv run pytest deploy/tests -q
+
+      - uses: superfly/flyctl-actions/setup-flyctl@1.5
+        if: steps.tip.outputs.deploy == 'true'
+
+      # Against the Fly platform, with the deploy token: unknown keys fail the deploy here
+      # instead of being ignored.
+      - name: fly config validate
+        if: steps.tip.outputs.deploy == 'true'
+        run: flyctl config validate --strict
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+      # Remote builder (no Docker on the runner). The release_command in fly.toml
+      # (deploy/release.sh: alembic upgrade head, with lock and statement timeouts) runs in a
+      # temporary machine first; if it fails, flyctl exits non-zero, no machine is replaced,
+      # and this job fails. --ha=false keeps one machine per process group (the Postgres
+      # connection budget in docs/deploy.md assumes it).
+      - name: fly deploy
+        if: steps.tip.outputs.deploy == 'true'
+        run: >-
+          flyctl deploy --remote-only --ha=false
+          --image-label "git-${DEPLOY_SHA::12}"
+          --wait-timeout 5m
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+      - uses: actions/setup-python@v5
+        if: steps.tip.outputs.deploy == 'true'
+        with:
+          python-version: "3.13"
+
+      # Fails loudly: non-zero exit and a ::error:: annotation naming the release to roll back.
+      # SMOKE_SSR_PATH / SMOKE_SSR_EXPECT (repository variables, optional): a web page rendered
+      # server-side from API data, and text it must contain; see scripts/healthcheck.py.
+      - name: Smoke check (api /readyz, web home, web -> api proxy, server-side render)
+        if: steps.tip.outputs.deploy == 'true'
+        env:
+          SMOKE_SSR_PATH: ${{ vars.SMOKE_SSR_PATH }}
+          SMOKE_SSR_EXPECT: ${{ vars.SMOKE_SSR_EXPECT }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if ! python scripts/healthcheck.py --api https://api.tillset.com --web https://tillset.com \
+               --ssr-path "$SMOKE_SSR_PATH" --ssr-expect "$SMOKE_SSR_EXPECT"; then
+            echo "::error title=Smoke check failed::tillset-api deployed but is not healthy. Logs: flyctl logs -a tillset-api. Roll back: see docs/deploy.md (Rollback)."
+            flyctl releases -a tillset-api --image | head -5 || true
+            exit 1
+          fi
