@@ -115,6 +115,30 @@ def test_the_scheduler_enqueues_each_retry_once_and_the_job_charges(
     assert (row.status, row.next_retry_at) == ("paid", None)
 
 
+def test_a_retry_whose_job_went_dead_is_enqueued_again_and_recovers(
+    db: Session, fake: FakeProvider, user: int, meter: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provider was down for the retry job's whole attempt budget, so the job went dead
+    without moving the schedule. Its dedupe key is taken for good; the scheduler enqueues a
+    fresh run of the same retry instead of losing it, and only one while that run is live."""
+    add_card(db, user, "pm_card_declined")
+    billed(db, fake, user, meter)
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + DAY) == 1
+    db.execute(text("UPDATE jobs SET status = 'dead', attempts = max_attempts WHERE kind = 'invoice_retry'"))
+    db.commit()
+
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + DAY + timedelta(hours=1)) == 1
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + DAY + timedelta(hours=1)) == 0  # the rerun is live
+    assert sorted(j.status for j in jobs_of(db, "invoice_retry")) == ["dead", "queued"]
+
+    db.execute(text("UPDATE payment_methods SET is_default = false WHERE user_id = :u"), {"u": user})
+    add_card(db, user, "pm_card_visa")
+    monkeypatch.setattr("app.handlers.usage.get_provider", lambda: fake)
+    assert run_jobs(db, kinds={"invoice_retry"}, clock=FrozenClock(AFTER_OCT + DAY + timedelta(hours=1))) == 1
+    assert invoices_of(db, user)[0].status == "paid"
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + 2 * DAY) == 0
+
+
 def test_a_stale_retry_job_charges_nothing(db: Session, fake: FakeProvider, user: int, meter: int) -> None:
     add_card(db, user, "pm_card_declined")
     invoice = billed(db, fake, user, meter)

@@ -64,6 +64,12 @@ def enqueue(
     return int(row) if row is not None else None
 
 
+def status_by_dedupe_key(session: Session, dedupe_key: str) -> str | None:
+    """The status of the job enqueued with this dedupe key, or None if there is none."""
+    value = session.execute(text("SELECT status FROM jobs WHERE dedupe_key = :k"), {"k": dedupe_key}).scalar()
+    return str(value) if value is not None else None
+
+
 def claim(session: Session, worker_id: str, *, now: datetime, lease_seconds: int = 60, limit: int = 1) -> list[Job]:
     """Claim ready jobs (queued and due, or running with an expired lease) and commit, so the
     lease is visible to other workers before the handler runs."""
