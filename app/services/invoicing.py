@@ -67,12 +67,13 @@ from app.events import emit
 from app.jobs.queue import enqueue
 from app.payments.provider import (
     ChargeResult,
-    IntentStatus,
+    IntentLookup,
     PaymentProvider,
     ProviderError,
     charge_attempt_key,
     charge_metadata,
-    lookup_intent_status,
+    find_attempt_intent,
+    lookup_intent,
 )
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
@@ -90,7 +91,9 @@ log = structlog.get_logger()
 MINIMUM_CHARGE_CENTS = 50
 
 BuildOutcome = Literal["created", "existing", "zero_amount", "carried_forward"]
-ChargeOutcome = Literal["charged", "payment_failed", "requires_action", "processing", "skipped", "error"]
+# "busy": another runner holds this invoice's charge lock right now (try again shortly);
+# "skipped": nothing to do (paid, not payable, a stale retry job).
+ChargeOutcome = Literal["charged", "payment_failed", "requires_action", "processing", "skipped", "busy", "error"]
 
 
 @dataclass
@@ -319,7 +322,7 @@ def charge_invoice(
     that attempt instead of charging again."""
     with get_engine().connect() as lock_conn:
         if not repo.try_charge_lock(lock_conn, invoice_id):
-            return "skipped"  # another runner is charging it right now
+            return "busy"  # another runner is charging it right now
         try:
             return _charge_locked(
                 session, provider, invoice_id, now=now, mode=mode, retry_count=retry_count, request_key=request_key
@@ -333,6 +336,8 @@ class _Plan:
     invoice: Invoice
     order: Order
     attempt: payments_repo.ChargeAttempt
+    # An attempt an earlier run committed and never recorded (vs one made in this run).
+    replay: bool = False
 
 
 def _charge_locked(
@@ -345,15 +350,19 @@ def _charge_locked(
     retry_count: int | None,
     request_key: str | None,
 ) -> ChargeOutcome:
-    for _ in range(3):
+    for _ in range(4):
         plan = _prepare_charge(
             session, provider, invoice_id, now=now, mode=mode, retry_count=retry_count, request_key=request_key
         )
         if plan == "verified":
-            continue  # earlier open intents were settled: decide again from the current state
+            continue  # earlier attempts were settled: decide again from the current state
         if isinstance(plan, str):
             return plan
-        return _charge_plan(session, provider, plan, now=now, mode=mode)
+        charged = _charge_plan(session, provider, plan, now=now, mode=mode)
+        if charged == "verified":
+            continue  # a replay the provider refused was abandoned: a fresh attempt follows
+        return charged
+    log.error("invoice.too_many_passes", invoice_id=invoice_id)
     return "skipped"
 
 
@@ -391,27 +400,25 @@ def _prepare_charge(
             payment = payments_repo.find_by_provider_id(session, prior.provider, prior.provider_payment_id)
             session.commit()
             return _outcome_of(payment.status if payment is not None else "failed")
+        if prior is not None and prior.abandoned_at is not None:
+            session.commit()
+            return "payment_failed"  # the provider refused that request: a new key tries again
         if prior is not None:
             session.commit()
-            return _Plan(invoice, order, prior)
+            if now - prior.created_at > REPLAY_WINDOW:
+                return _resolve_unrecorded(session, provider, invoice, order, prior, now=now, mode=mode)
+            return _Plan(invoice, order, prior, replay=True)
     previous = payments_repo.latest_attempt(session, order.id)
-    if previous is not None and previous.provider_payment_id is None:
+    if previous is not None and previous.unrecorded:
         # A worker charged (or was about to) and died before recording: replay that exact
         # request (same key, card and amount) to learn its outcome, never a new charge first.
-        if now - previous.created_at > REPLAY_WINDOW:
-            audit.record(
-                session,
-                action="payment.needs_review",
-                entity_type="invoice",
-                entity_id=invoice.id,
-                after={"reason": "unrecorded_charge_attempt", "charge_attempt_id": previous.id},
-            )
-            session.commit()
-            log.error("invoice.unrecorded_attempt", invoice_id=invoice.id, charge_attempt_id=previous.id)
-            return "skipped"
         session.commit()
-        return _Plan(invoice, order, previous)
-    if mode == "run" and existing:
+        if now - previous.created_at > REPLAY_WINDOW:
+            # The provider forgets idempotency keys after a day, so a replay now could charge
+            # again: look the attempt up by its metadata instead.
+            return _resolve_unrecorded(session, provider, invoice, order, previous, now=now, mode=mode)
+        return _Plan(invoice, order, previous, replay=True)
+    if mode == "run" and any(p.status != "canceled" for p in existing):
         session.commit()
         return "skipped"  # attempted already (a concurrent runner finished first)
     open_payments = [p for p in existing if p.status in OPEN_STATUSES]
@@ -482,35 +489,135 @@ def _verify_open_intents(
 ) -> "ChargeOutcome | Literal['verified']":
     """An earlier attempt is still open (3DS pending, a debit settling): ask the provider
     before charging again. Succeeded: record it (paid, nothing charged). Processing: wait for
-    its webhook. requires_action: abandoned, so cancel it first (it could otherwise still be
-    paid on top of the new charge). No transaction is open while calling out."""
-    statuses: list[tuple[payments_repo.Payment, IntentStatus]] = []
+    its webhook. Anything else not final (requires_action, or the requires_payment_method
+    Stripe leaves an off-session 3DS decline in): abandoned, so `lookup_intent` cancels it
+    first (it could otherwise still be paid on top of the new charge). A `processing` payment
+    whose debit failed at the provider (its webhook not here yet) is recorded as the webhook
+    would, failure bookkeeping included, and nothing else is charged in this run, unless it
+    is the customer's pay request. No transaction is open while calling out."""
+    statuses: list[tuple[payments_repo.Payment, IntentLookup]] = []
     for payment in open_payments:
-        status = lookup_intent_status(provider, payment.provider_payment_id)
-        log.info("invoice.open_intent_looked_up", invoice_id=invoice.id, payment_id=payment.id, status=status)
-        statuses.append((payment, status))
-    for payment, status in statuses:
-        if status == "succeeded":
+        found = lookup_intent(provider, payment.provider_payment_id)
+        log.info(
+            "invoice.open_intent_looked_up",
+            invoice_id=invoice.id,
+            payment_id=payment.id,
+            reported=found.reported,
+            status=found.status,
+        )
+        statuses.append((payment, found))
+    for payment, found in statuses:
+        if found.status == "succeeded":
             return record_charge(
                 session, provider, invoice, order, ChargeResult(payment.provider_payment_id, "succeeded"), now=now
             )
+    debit_failed = False
     try:
-        for payment, status in statuses:
-            if status != "processing":
-                reported: PaymentStatus = "canceled" if status == "canceled" else "failed"
-                webhooks.record_provider_status(session, provider.name, payment, reported, now=now)
+        for payment, found in statuses:
+            if found.status == "processing":
+                continue
+            if payment.status == "processing" and found.reported == "requires_payment_method":
+                if webhooks.record_provider_status(session, provider.name, payment, "failed", now=now):
+                    # We moved it (not its webhook, which settles it itself): settle it here.
+                    refreshed = payments_repo.get(session, payment.id)
+                    assert refreshed is not None
+                    debit_failed = settle_failed_charge(session, refreshed, now=now) or debit_failed
+                continue
+            reported: PaymentStatus = "canceled" if found.status == "canceled" else "failed"
+            webhooks.record_provider_status(session, provider.name, payment, reported, now=now)
         session.commit()
     except BaseException:
         session.rollback()
         raise
-    if any(status == "processing" for _, status in statuses):
+    if any(found.status == "processing" for _, found in statuses):
         return "processing"
-    return "verified"
+    if debit_failed and mode != "pay":
+        return "payment_failed"  # recorded as that attempt's failure; the schedule moves on
+    return "verified"  # (a pay request goes on: the customer asked to be charged now)
+
+
+def _resolve_unrecorded(
+    session: Session,
+    provider: PaymentProvider,
+    invoice: Invoice,
+    order: Order,
+    attempt: payments_repo.ChargeAttempt,
+    *,
+    now: datetime,
+    mode: ChargeMode,
+) -> "ChargeOutcome | Literal['verified']":
+    """An attempt committed long ago whose outcome was never recorded. Its idempotency key may
+    have expired, so it is not replayed: the provider is searched for an intent carrying its
+    charge_attempt_id. None: it never charged, so it is abandoned ("verified": the caller
+    decides again and makes a fresh attempt). Succeeded or processing: recorded like the
+    charge's own result. Anything else: canceled if still open, recorded as dead, and the
+    caller goes on. Provider errors propagate (the retry job reruns). No transaction is open
+    while calling out."""
+    intent = find_attempt_intent(provider, charge_attempt_id=attempt.id, order_id=order.id)
+    try:
+        if intent is None:
+            if payments_repo.abandon_attempt(session, attempt.id, now=now):
+                _audit_abandoned(session, invoice, attempt, reason="no_intent_at_provider")
+            session.commit()
+            return "verified"
+        found = lookup_intent(provider, intent.id)
+        log.info(
+            "invoice.unrecorded_attempt_found", charge_attempt_id=attempt.id, intent=intent.id, status=found.status
+        )
+        if found.status in ("succeeded", "processing"):
+            return record_charge(
+                session,
+                provider,
+                invoice,
+                order,
+                ChargeResult(intent.id, found.status),
+                now=now,
+                mode=mode,
+                charge_attempt_id=attempt.id,
+            )
+        payments_repo.record_attempt(session, attempt.id, order_id=order.id, provider_payment_id=intent.id, now=now)
+        existing = payments_repo.find_by_provider_id(session, provider.name, intent.id)
+        if existing is None:
+            payments_repo.insert(
+                session,
+                order_id=order.id,
+                provider=provider.name,
+                provider_payment_id=intent.id,
+                amount_cents=attempt.amount_cents,
+                currency=attempt.currency,
+                status="canceled",
+            )
+        else:
+            webhooks.record_provider_status(session, provider.name, existing, "canceled", now=now)
+        session.commit()
+        return "verified"
+    except BaseException:
+        session.rollback()
+        raise
+
+
+def _audit_abandoned(
+    session: Session, invoice: Invoice, attempt: payments_repo.ChargeAttempt, *, reason: str, code: str | None = None
+) -> None:
+    audit.record(
+        session,
+        action="charge_attempt.abandoned",
+        entity_type="invoice",
+        entity_id=invoice.id,
+        after={
+            "reason": reason,
+            "charge_attempt_id": attempt.id,
+            "order_id": attempt.order_id,
+            "attempted_at": attempt.created_at,
+            "code": code,
+        },
+    )
+    log.warning("invoice.attempt_abandoned", invoice_id=invoice.id, charge_attempt_id=attempt.id, reason=reason)
 
 
 def _charge_plan(
     session: Session, provider: PaymentProvider, plan: _Plan, *, now: datetime, mode: ChargeMode
-) -> ChargeOutcome:
+) -> "ChargeOutcome | Literal['verified']":
     invoice, order, attempt = plan.invoice, plan.order, plan.attempt
     contact = orders_repo.contact(session, order.user_id)
     session.commit()  # end the read snapshot before calling out
@@ -531,12 +638,48 @@ def _charge_plan(
             metadata=charge_metadata(order.id, order.number, attempt.id, invoice_id=invoice.id),
         )
     except ProviderError as exc:
+        session.rollback()
+        if exc.kind == "invalid_request":
+            return _refused(session, plan, exc, now=now, mode=mode)
         # Unknown whether money moved. Record nothing: the attempt stays unrecorded, and the
         # next run, retry or pay request replays the same request and learns the outcome.
-        session.rollback()
         log.warning("invoice.charge_error", invoice_id=invoice.id, order_id=order.id, code=exc.code)
         return "error"
     return record_charge(session, provider, invoice, order, result, now=now, mode=mode, charge_attempt_id=attempt.id)
+
+
+def _refused(
+    session: Session, plan: _Plan, exc: ProviderError, *, now: datetime, mode: ChargeMode
+) -> "ChargeOutcome | Literal['verified']":
+    """The provider rejected the charge request itself (a card detached since, a bad
+    parameter): no intent exists, and replaying it would be rejected again forever. The
+    attempt is abandoned. A replay from an earlier run returns "verified" (a fresh attempt on
+    the current default card follows); a fresh attempt that is refused is a failed charge."""
+    invoice, order, attempt = plan.invoice, plan.order, plan.attempt
+    try:
+        if payments_repo.abandon_attempt(session, attempt.id, now=now):
+            _audit_abandoned(session, invoice, attempt, reason="refused_by_provider", code=exc.code)
+        if plan.replay and mode != "pay":
+            session.commit()
+            return "verified"
+        locked = orders_repo.lock(session, order.id)
+        assert locked is not None
+        if order_state.is_paid(locked.status):  # type: ignore[arg-type]
+            session.commit()
+            return "skipped"
+        audit.record(
+            session,
+            action="invoice.charge",
+            entity_type="invoice",
+            entity_id=invoice.id,
+            after={"order_id": locked.id, "status": "failed", "failure_code": exc.code, "mode": mode},
+        )
+        _mark_failed(session, invoice, locked, code=exc.code, message=exc.message, now=now, mode=mode)
+        session.commit()
+        return "payment_failed"
+    except BaseException:
+        session.rollback()
+        raise
 
 
 def record_charge(
@@ -697,6 +840,62 @@ def _mark_failed(
     )
 
 
+def settle_failed_charge(session: Session, payment: payments_repo.Payment, *, now: datetime) -> bool:
+    """A usage invoice charge that came back `processing` and was then failed by the provider
+    (its payment_intent.payment_failed webhook, or a lookup before the next attempt): record
+    the failure as if it had come back synchronously, so the retry schedule starts (a first
+    charge) or moves on (an automatic retry), with its email. The attempt that made the charge
+    decides which; a stale one (the schedule moved on since) changes nothing. In the caller's
+    transaction, which holds (or may take) the payment's lock first. Returns True if recorded."""
+    order = orders_repo.lock(session, payment.order_id)
+    if order is None or order.kind != "invoice" or order_state.is_paid(order.status):  # type: ignore[arg-type]
+        return False
+    invoice = repo.invoice_for_order(session, order.id)
+    if invoice is None or invoice.status not in PAYABLE:
+        return False
+    collection = orders_repo.lock_invoice_collection(session, invoice.id)
+    assert collection is not None
+    attempt = payments_repo.attempt_for_intent(session, payment.provider, payment.provider_payment_id)
+    mode: ChargeMode | None
+    scheduled = collection.first_failed_at is not None
+    if attempt is not None and attempt.request_key is not None:
+        mode = "pay"
+    elif attempt is not None and scheduled and attempt.attempt == collection.retry_count + 1:
+        mode = "retry"
+    elif attempt is None or attempt.attempt == collection.retry_count:
+        mode = "run"
+    else:
+        mode = None
+    if mode is None:
+        log.info("invoice.settle_stale", invoice_id=invoice.id, payment_id=payment.id)
+        return False
+    audit.record(
+        session,
+        action="invoice.charge",
+        entity_type="invoice",
+        entity_id=invoice.id,
+        after={
+            "order_id": order.id,
+            "payment_id": payment.id,
+            "status": "failed",
+            "failure_code": payment.failure_code,
+            "mode": mode,
+            "settled": True,
+        },
+    )
+    _mark_failed(
+        session,
+        invoice,
+        order,
+        code=payment.failure_code or "payment_failed",
+        message=payment.failure_message or "The payment didn't go through",
+        now=now,
+        mode=mode,
+    )
+    log.info("invoice.settled_failed_charge", invoice_id=invoice.id, payment_id=payment.id, mode=mode)
+    return True
+
+
 # ---------------------------------------------------------------- order.paid -> invoice paid
 
 
@@ -749,16 +948,24 @@ def _invoice_receipt(session: Session, invoice: Invoice, order_id: int) -> None:
 INVOICE_RETRY_JOB = "invoice_retry"
 
 
+def retry_dedupe_key(invoice_id: int, retry_count: int, next_retry_at: datetime) -> str:
+    """Once per scheduled retry. The due time is in the key as well as the retry number: the
+    jobs dedupe index is permanent (finished and dead jobs too), and a retry that ended without
+    moving the schedule (it came back processing and the webhook then failed it, which
+    reschedules it) must be enqueueable again once its new time comes."""
+    return f"invoice_retry:{invoice_id}:{retry_count}:{next_retry_at.isoformat()}"
+
+
 def schedule_retries(session: Session, *, now: datetime) -> int:
-    """The invoice_retry_scheduler periodic job: enqueue each due automatic retry once (the
-    dedupe key names the invoice and the retry), however often it fires. Commits."""
+    """The invoice_retry_scheduler periodic job: enqueue each due automatic retry once,
+    however often it fires (`retry_dedupe_key`). Commits."""
     enqueued = 0
     for due in orders_repo.invoices_due_for_retry(session, now=now, limit=RETRY_BATCH):
         if enqueue(
             session,
             INVOICE_RETRY_JOB,
             {"invoice_id": due.invoice_id, "retry_count": due.retry_count},
-            dedupe_key=f"invoice_retry:{due.invoice_id}:{due.retry_count}",
+            dedupe_key=retry_dedupe_key(due.invoice_id, due.retry_count, due.next_retry_at),
             run_at=now,
         ):
             enqueued += 1
@@ -912,7 +1119,7 @@ def pay_invoice(
     outcome = charge_invoice(session, provider, invoice_id, now=now, mode="pay", request_key=key)
     if outcome == "error":
         raise AppError("payment_provider_error", "The payment provider couldn't take the payment", status=502)
-    if outcome == "skipped":
+    if outcome == "skipped" or outcome == "busy":
         after = account_invoice(session, user_id, invoice_id)
         session.commit()
         if after.summary.invoice.status == "paid":

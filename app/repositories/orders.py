@@ -412,6 +412,7 @@ def clear_invoice_retry(session: Session, invoice_id: int) -> None:
 class DueInvoice:
     invoice_id: int
     retry_count: int
+    next_retry_at: datetime
 
 
 def invoices_due_for_retry(session: Session, *, now: datetime, limit: int) -> list[DueInvoice]:
@@ -419,11 +420,11 @@ def invoices_due_for_retry(session: Session, *, now: datetime, limit: int) -> li
     rows = session.execute(
         text(
             """
-            SELECT id, retry_count FROM invoices
+            SELECT id, retry_count, next_retry_at FROM invoices
              WHERE status = 'open' AND next_retry_at <= :now
              ORDER BY next_retry_at, id LIMIT :limit
             """
         ),
         {"now": now, "limit": limit},
     ).all()
-    return [DueInvoice(int(r.id), int(r.retry_count)) for r in rows]
+    return [DueInvoice(int(r.id), int(r.retry_count), r.next_retry_at.astimezone(UTC)) for r in rows]

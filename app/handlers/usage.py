@@ -10,7 +10,9 @@
 - invoice_retry_scheduler (every 5 minutes): enqueue the due automatic retries of open
   invoices (+1, +3, +5 days after the first failure), once each (deduped per retry).
 - invoice_retry: one automatic retry. A provider error raises so the queue reruns it; the
-  rerun replays the same unrecorded attempt rather than charging anew.
+  rerun replays the same unrecorded attempt rather than charging anew. So does finding the
+  invoice busy (a pay request holds its charge lock): skipping would lose the retry, since
+  its job is deduped for good.
 - order.paid: mark the order's usage invoice paid, whichever path paid the order.
 """
 
@@ -55,6 +57,8 @@ def invoice_retry(session: Session, payload: dict[str, Any], clock: Clock) -> No
     )
     if outcome == "error":
         raise RuntimeError(f"invoice {payload['invoice_id']}: provider error on retry; retrying")
+    if outcome == "busy":
+        raise RuntimeError(f"invoice {payload['invoice_id']}: being charged by another runner; retrying")
 
 
 @on("order.paid")

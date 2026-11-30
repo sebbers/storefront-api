@@ -18,6 +18,18 @@ setup_intent.succeeded without a payment method pays nothing and is flagged. The
 details come from the provider, fetched by `card_to_save` BEFORE the job locks anything: no
 provider call while holding row locks.
 
+Off-session 3D Secure: Stripe declines an off-session charge that needs authentication with a
+402 and then sends payment_intent.payment_failed with last_payment_error.code
+"authentication_required", the intent in requires_payment_method. For a renewal or usage
+invoice that is not a failure the customer can't fix: they can still confirm that intent.
+The payment is kept in requires_action, with the event's client_secret, so the account pages
+keep offering stripe.confirmCardPayment (`_reported_status`).
+
+A usage invoice charge that came back `processing` and is then failed by its webhook gets the
+same failure bookkeeping as a synchronous decline (invoicing.settle_failed_charge: the retry
+schedule starts or moves on, with its email). Renewals do the same through the scheduler
+(renewals.settle_failed_charge).
+
 Refunds: charge.refunded (each refund it lists) and refund events (charge.refund.updated,
 refund.created/updated/failed) are reconciled by services/refunds.reconcile.
 """
@@ -247,6 +259,25 @@ def _flag_for_review(session: Session, *, payment: Payment, order_id: int, reaso
     return f"needs_review: {reason}"
 
 
+OFF_SESSION_KINDS = frozenset({"renewal", "invoice"})
+
+
+def _reported_status(session: Session, obj: dict[str, Any], reported: PaymentStatus, payment: Payment) -> PaymentStatus:
+    """payment_intent.payment_failed for an off-session charge (a renewal or usage invoice)
+    that only needs the customer to authenticate is requires_action, not failed: the intent
+    can still be confirmed with its client_secret. An on-session checkout's failed 3DS is a
+    failure as before (the customer is on the page and retries there)."""
+    if reported != "failed":
+        return reported
+    error = obj.get("last_payment_error") or {}
+    if not isinstance(error, dict) or error.get("code") != "authentication_required":
+        return reported
+    order = orders_repo.get(session, payment.order_id)
+    if order is None or order.kind not in OFF_SESSION_KINDS:
+        return reported
+    return "requires_action"
+
+
 def _apply_intent_event(
     session: Session,
     obj: dict[str, Any],
@@ -262,6 +293,7 @@ def _apply_intent_event(
     if payment is None:
         log.warning("webhook.unknown_payment", intent_id=obj.get("id"))
         return None
+    reported = _reported_status(session, obj, reported, payment)
     secret = obj.get("client_secret")
     if reported == "requires_action" and isinstance(secret, str) and secret:
         payments_repo.set_client_secret(session, payment.id, secret)  # 3DS for an off-session charge
@@ -339,6 +371,13 @@ def _apply_intent_event(
         fulfilment.mark_order_paid(session, order, now=now, payment_id=payment.id)
     elif new_status == "failed":
         _move_order(session, order, "payment_failed", now=now)
+        if order.kind == "invoice" and current == "processing":
+            # A charge that came back processing failed later: dun as for a synchronous decline.
+            from app.services import invoicing  # invoicing imports this module
+
+            failed_payment = payments_repo.get(session, payment.id)
+            assert failed_payment is not None
+            invoicing.settle_failed_charge(session, failed_payment, now=now)
     elif new_status == "canceled":
         # The intent can never be paid now. A pending checkout is abandoned; a failed one stays
         # failed (the diagram has no failed -> canceled arrow) and simply can't retry. A
@@ -353,18 +392,19 @@ def _apply_intent_event(
 
 def record_provider_status(
     session: Session, provider: str, payment: Payment, reported: PaymentStatus, *, now: datetime
-) -> None:
+) -> bool:
     """Apply a status read from the provider (get_payment_intent, or after cancel_payment_intent)
     to a payment row, as its webhook would: through the payment state machine, audited. For
     the off-session retry paths, which settle an earlier attempt before charging again. Only
-    the payment row: the caller owns what happens to the order. In the caller's transaction."""
+    the payment row: the caller owns what happens to the order. In the caller's transaction.
+    Returns whether this call moved the payment (False: its webhook got there first)."""
     locked = payments_repo.lock_by_provider_id(session, provider, payment.provider_payment_id)
     if locked is None:
-        return
+        return False
     current: PaymentStatus = locked.status  # type: ignore[assignment]
     new_status = payment_state.next_status(current, reported)
     if new_status == current:
-        return
+        return False
     failed = new_status == "failed"
     payments_repo.set_status(
         session,
@@ -383,6 +423,7 @@ def record_provider_status(
         after={"status": new_status, "source": "provider_lookup"},
     )
     log.info("payment.status", payment_id=locked.id, from_status=current, to_status=new_status, source="lookup")
+    return True
 
 
 MAKE_DEFAULT_ATTEMPTS = 3

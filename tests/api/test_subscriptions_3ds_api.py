@@ -50,6 +50,29 @@ def test_requires_action_is_exposed_then_cleared_by_the_webhook(client: TestClie
         }
         assert listed["status"] == "past_due"
 
+        # On Stripe the 402 is followed by payment_intent.payment_failed (authentication_required):
+        # the action must survive it, or the frontend never gets the secret to confirm.
+        failed = {
+            "id": intent_id,
+            "amount": 1500,
+            "currency": "usd",
+            "status": "requires_payment_method",
+            "client_secret": f"{intent_id}_secret",
+            "last_payment_error": {"code": "authentication_required", "message": "Authentication required"},
+        }
+        stored = payments_repo.insert_event(
+            db,
+            provider="stripe",
+            event_id="evt_3ds_failed",
+            type="payment_intent.payment_failed",
+            payload={"id": "evt_3ds_failed", "type": "payment_intent.payment_failed", "data": {"object": failed}},
+        )
+        assert stored is not None
+        webhooks.process(db, stored, payment_provider="fake", now=clock.now())
+        db.commit()
+        (listed,) = client.get(URL).json()
+        assert listed["payment_action"] == action
+
         # stripe.confirmCardPayment succeeds in the browser; the provider sends the webhook.
         event_id = "evt_3ds_done"
         obj = {"id": intent_id, "amount": 1500, "amount_received": 1500, "currency": "usd"}
