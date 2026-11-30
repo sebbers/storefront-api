@@ -64,8 +64,8 @@ jobs:
           fi
 
       # The deploy tooling's own tests (entrypoint, release command, dual-stack server, smoke
-      # check, fly.toml invariants). They live in deploy/tests, outside CI's testpaths, until
-      # ci.yml runs them too. No database needed.
+      # check, fly.toml invariants), from deploy/tests. ci.yml runs them on every push and pull
+      # request too; this is the last check before shipping. No database needed.
       - uses: astral-sh/setup-uv@v6
         if: steps.tip.outputs.deploy == 'true'
         with:
