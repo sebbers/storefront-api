@@ -50,7 +50,16 @@ jobs:
       # fix forward, or run this workflow by hand on main.)
       - name: Still the tip of main?
         id: tip
+        env:
+          HAS_FLY_TOKEN: ${{ secrets.FLY_API_TOKEN != '' }}
         run: |
+          # Until the owner adds the FLY_API_TOKEN secret (docs/deploy.md, "First deploy"),
+          # skip cleanly instead of failing on every push.
+          if [ "$HAS_FLY_TOKEN" != "true" ]; then
+            echo "::notice title=Deploy skipped::FLY_API_TOKEN isn't set yet; see docs/deploy.md."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           tip="$(git ls-remote origin refs/heads/main | cut -f1)"
           if [ -z "$tip" ]; then
             echo "::error title=Deploy::could not read refs/heads/main from origin"
