@@ -182,19 +182,22 @@ class TaxServiceBusy(TaxServiceError):
 
 def call_service(svc: "TaxService", address: Address, *, deadline: float | None = None) -> ServiceAnswer:
     """`svc.lookup(address)` with a hard wall-clock bound (default SERVICE_DEADLINE_SECONDS)."""
-    if not _SLOTS.acquire(blocking=False):
+    # Bind the semaphore once: a call that outlives its caller must release the same semaphore
+    # it acquired, even if the module-level one has been replaced (tests, reconfiguration).
+    slots = _SLOTS
+    if not slots.acquire(blocking=False):
         raise TaxServiceBusy("all service slots are busy")
 
     def run() -> ServiceAnswer:
         try:
             return svc.lookup(address)
         finally:
-            _SLOTS.release()
+            slots.release()
 
     try:
         future = _EXECUTOR.submit(run)
     except BaseException:
-        _SLOTS.release()
+        slots.release()
         raise
     try:
         return future.result(timeout=SERVICE_DEADLINE_SECONDS if deadline is None else deadline)
