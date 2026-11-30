@@ -10,7 +10,7 @@ from app.deps import DB
 from app.errors import AppError
 from app.pagination import clamp_limit, decode_cursor, encode_cursor
 from app.schemas.common import Address, ErrorResponse, Page
-from app.schemas.orders import OrderDetailOut, OrderItemOut, OrderSummaryOut, PaymentOut
+from app.schemas.orders import OrderDetailOut, OrderItemOut, OrderRefundOut, OrderSummaryOut, PaymentOut
 from app.services import checkout as checkout_service
 
 router = APIRouter(prefix="/account/orders", tags=["account"])
@@ -102,6 +102,16 @@ def get_order(number: str, db: DB, user: User) -> OrderDetailOut:
                 created_at=p.created_at,
             )
             for p in d.payments
+        ],
+        refunds=[
+            OrderRefundOut(
+                amount_cents=r.amount_cents,
+                currency=o.currency,
+                status=r.status,
+                reason=r.reason,
+                created_at=r.created_at,
+            )
+            for r in d.refunds
         ],
         license_keys_pending=d.keys_pending,
     )

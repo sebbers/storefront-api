@@ -48,6 +48,7 @@ from app.repositories import carts as carts_repo
 from app.repositories import license_keys as license_keys_repo
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
+from app.repositories import refunds as refunds_repo
 from app.repositories.carts import Cart
 from app.repositories.orders import Order
 from app.schemas.common import Address
@@ -357,6 +358,7 @@ class OrderDetail:
     keys: dict[int, list[str]]  # order_item_id -> keys; empty unless the order is paid
     show_deliverables: bool
     keys_pending: bool
+    refunds: list[refunds_repo.Refund]
 
 
 def list_orders(
@@ -376,7 +378,8 @@ def order_detail(session: Session, user_id: int, number: str) -> OrderDetail:
         for k in license_keys_repo.for_order(session, order.id):
             keys.setdefault(k.order_item_id, []).append(k.key)
     pending = deliver and any(i.delivers_license_key and len(keys.get(i.id, [])) < i.quantity for i in items)
-    return OrderDetail(order, items, payments_repo.for_order(session, order.id), keys, deliver, pending)
+    payments = payments_repo.for_order(session, order.id)
+    return OrderDetail(order, items, payments, keys, deliver, pending, refunds_repo.for_order(session, order.id))
 
 
 # --- abandoned free-trial checkouts -----------------------------------------------------------
