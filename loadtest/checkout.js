@@ -19,6 +19,8 @@ const timeToPaid = new Trend('time_to_paid', true);
 const notPaid = new Counter('orders_not_paid');
 
 export const options = {
+  // k6 clears each VU's cookie jar between iterations by default; keep the session from login().
+  noCookiesReset: true,
   scenarios: {
     buyers: {
       executor: 'constant-arrival-rate',

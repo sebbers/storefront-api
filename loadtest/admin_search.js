@@ -9,6 +9,8 @@ const NAMES = ['hopper', 'lovelace', 'torvalds', 'liskov', 'turing', 'grace', 'a
 const STATUSES = ['', '', '', 'paid', 'refunded', 'failed'];
 
 export const options = {
+  // k6 clears each VU's cookie jar between iterations by default; keep the session from login().
+  noCookiesReset: true,
   scenarios: {
     admins: { executor: 'constant-vus', vus: 5, duration: '2m' },
   },

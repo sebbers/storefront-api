@@ -37,7 +37,8 @@ export function postJson(url, body, tags, extraHeaders = {}) {
   return http.post(url, JSON.stringify(body), { headers: headers(extraHeaders), tags });
 }
 
-// Signs in once per VU; k6 keeps the session cookie in the VU's cookie jar.
+// Signs in once per VU; k6 keeps the session cookie in the VU's cookie jar as long as the
+// script sets options.noCookiesReset (k6 otherwise clears the jar before every iteration).
 export function login(email) {
   const res = postJson(`${API}/auth/login`, { email, password: PASSWORD }, { name: 'login' });
   if (!check(res, { 'login 200': (r) => r.status === 200 })) {
