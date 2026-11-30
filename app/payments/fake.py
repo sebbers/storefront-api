@@ -2,7 +2,9 @@
 
 - The same idempotency key returns the same object instead of charging again.
 - Payment method ids decide outcomes: "pm_card_visa" succeeds, "pm_card_declined" fails with
-  card_declined, "pm_card_authentication_required" needs 3DS. As on Stripe, an off-session
+  card_declined, "pm_card_authentication_required" needs 3DS. A test card is matched by
+  prefix, so per-account ids like "pm_card_declined_u7" (card ids are unique across accounts)
+  behave like the card they are named after. As on Stripe, an off-session
   charge that needs 3DS is declined with authentication_required (ChargeResult
   requires_action, with the client_secret) and its intent is left in
   `requires_payment_method`, where the customer can still confirm it.
@@ -66,6 +68,15 @@ CARDS = {
     "pm_card_declined": ("visa", "0002"),
     "pm_card_authentication_required": ("visa", "3155"),
 }
+
+
+def card_named_by(payment_method_id: str) -> str | None:
+    """The test card a payment method id is named after: the id itself, or a per-account
+    copy of it ("pm_card_declined_u7"). None for any other id (it behaves like pm_card_visa)."""
+    for card in CARDS:
+        if payment_method_id == card or payment_method_id.startswith(f"{card}_"):
+            return card
+    return None
 
 
 @dataclass
@@ -146,10 +157,11 @@ class FakeProvider:
             self._amounts[pid] = amount_cents
             secret = f"{pid}_secret"
             meta = dict(metadata)
-            if payment_method_id == "pm_card_declined":
+            card = card_named_by(payment_method_id)
+            if card == "pm_card_declined":
                 self._intents[pid] = PaymentIntent(pid, secret, "requires_payment_method", amount_cents, meta)
                 return ChargeResult(pid, "failed", "card_declined", "Your card was declined.")
-            if payment_method_id == "pm_card_authentication_required":
+            if card == "pm_card_authentication_required":
                 # Stripe's 402 authentication_required leaves the intent here, not in
                 # requires_action; confirmCardPayment(client_secret) can still complete it.
                 self._intents[pid] = PaymentIntent(pid, secret, "requires_payment_method", amount_cents, meta)
@@ -224,14 +236,17 @@ class FakeProvider:
         return result
 
     def create_setup_intent(
-        self, *, customer_id: str, idempotency_key: str, metadata: dict[str, str] | None = None
+        self,
+        *,
+        customer_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str] | None = None,
+        payment_method_types: list[str] | None = None,
     ) -> SetupIntent:
-        self.calls.append(
-            (
-                "create_setup_intent",
-                {"customer_id": customer_id, "idempotency_key": idempotency_key, "metadata": metadata},
-            )
-        )
+        call: dict[str, Any] = {"customer_id": customer_id, "idempotency_key": idempotency_key, "metadata": metadata}
+        if payment_method_types is not None:
+            call["payment_method_types"] = payment_method_types
+        self.calls.append(("create_setup_intent", call))
 
         def make() -> SetupIntent:
             sid = self._id("seti")
@@ -249,9 +264,16 @@ class FakeProvider:
         status = self._setup_intents.get(setup_intent_id)
         if status is None:
             raise ProviderError("resource_missing", f"No such setup_intent: {setup_intent_id}")
-        if status == "succeeded":
-            raise ProviderError("setup_intent_unexpected_state", "This SetupIntent has already succeeded")
+        if status in ("succeeded", "canceled"):  # like Stripe: a final SetupIntent can't be canceled
+            raise ProviderError("setup_intent_unexpected_state", f"This SetupIntent has a status of {status}")
         self._setup_intents[setup_intent_id] = "canceled"
+
+    def get_setup_intent_status(self, setup_intent_id: str) -> str:
+        self.calls.append(("get_setup_intent_status", {"id": setup_intent_id}))
+        status = self._setup_intents.get(setup_intent_id)
+        if status is None:
+            raise ProviderError("resource_missing", f"No such setup_intent: {setup_intent_id}")
+        return status
 
     def setup_intent_status(self, setup_intent_id: str) -> str | None:
         return self._setup_intents.get(setup_intent_id)
@@ -271,7 +293,7 @@ class FakeProvider:
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
         self.calls.append(("get_payment_method", {"pm": payment_method_id}))
-        brand, last4 = CARDS.get(payment_method_id, ("visa", "4242"))
+        brand, last4 = CARDS[card_named_by(payment_method_id) or "pm_card_visa"]
         customer = self.payment_method_customers.get(payment_method_id, self._last_setup_customer)
         if customer is None:
             return _OwnerUnknownCard(payment_method_id, brand, last4, 12, 2030)

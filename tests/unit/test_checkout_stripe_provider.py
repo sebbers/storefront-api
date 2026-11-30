@@ -11,7 +11,7 @@ import pytest
 import stripe
 
 from app.payments.provider import InvalidSignature, ProviderError
-from app.payments.stripe_provider import StripeProvider, metadata_for_key
+from app.payments.stripe_provider import StripeProvider
 
 WHSEC = "whsec_test_secret"
 
@@ -205,7 +205,6 @@ def test_refund(provider: StripeProvider, http: RecordingHTTP, stripe_status: st
         "payment_intent": "pi_1",
         "amount": "500",
         "metadata[idempotency_key]": "refund:3",
-        "metadata[refund_id]": "3",
     }
     assert http.last["headers"]["Idempotency-Key"] == "refund:3"
 
@@ -218,23 +217,34 @@ def test_setup_intent(provider: StripeProvider, http: RecordingHTTP) -> None:
     assert http.last["params"]["metadata[idempotency_key]"] == "setup:1"
 
 
-def test_checkout_setup_intent_metadata_names_the_order(provider: StripeProvider, http: RecordingHTTP) -> None:
+def test_setup_intent_restricted_to_cards(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/setup_intents", {"id": "seti_5", "object": "setup_intent", "client_secret": "s"})
+    provider.create_setup_intent(customer_id="cus_1", idempotency_key="setup:1:k", payment_method_types=["card"])
+    params = http.last["params"]
+    assert params["payment_method_types[0]"] == "card"
+    assert not any(k.startswith("automatic_payment_methods") for k in params)  # Stripe refuses both
+
+
+def test_setup_intent_without_types_uses_automatic_methods(provider: StripeProvider, http: RecordingHTTP) -> None:
+    http.respond("POST", "/v1/setup_intents", {"id": "seti_6", "object": "setup_intent", "client_secret": "s"})
+    provider.create_setup_intent(customer_id="cus_1", idempotency_key="order:9:seti")
+    params = http.last["params"]
+    assert params["automatic_payment_methods[enabled]"] == "true"
+    assert not any(k.startswith("payment_method_types") for k in params)
+
+
+def test_metadata_is_only_what_the_caller_passed(provider: StripeProvider, http: RecordingHTTP) -> None:
+    """No ids are guessed from the idempotency key any more: callers name their rows."""
     http.respond("POST", "/v1/setup_intents", {"id": "seti_2", "object": "setup_intent", "client_secret": "seti_2_s"})
     provider.create_setup_intent(customer_id="cus_1", idempotency_key="order:42:seti")
-    assert http.last["params"]["metadata[order_id]"] == "42"
-
-
-@pytest.mark.parametrize(
-    ("key", "expected"),
-    [
-        ("refund:7", {"idempotency_key": "refund:7", "refund_id": "7"}),
-        ("order:12:seti", {"idempotency_key": "order:12:seti", "order_id": "12"}),
-        ("customer:3", {"idempotency_key": "customer:3"}),
-        ("refund:abc", {"idempotency_key": "refund:abc"}),
-    ],
-)
-def test_metadata_for_key(key: str, expected: dict[str, str]) -> None:
-    assert metadata_for_key(key) == expected
+    assert {k: v for k, v in http.last["params"].items() if k.startswith("metadata")} == {
+        "metadata[idempotency_key]": "order:42:seti"
+    }
+    http.respond("POST", "/v1/refunds", {"id": "re_2", "object": "refund", "status": "succeeded"})
+    provider.refund(payment_id="pi_1", amount_cents=100, idempotency_key="refund:7")
+    assert {k: v for k, v in http.last["params"].items() if k.startswith("metadata")} == {
+        "metadata[idempotency_key]": "refund:7"
+    }
 
 
 def test_payment_method_details_and_detach(provider: StripeProvider, http: RecordingHTTP) -> None:
@@ -363,6 +373,26 @@ def test_setup_intent_with_explicit_metadata_and_cancel(provider: StripeProvider
     http.respond("POST", "/v1/setup_intents/seti_3/cancel", {"id": "seti_3", "object": "setup_intent"})
     provider.cancel_setup_intent("seti_3")
     assert http.last["path"] == "/v1/setup_intents/seti_3/cancel"
+
+
+def test_cancel_of_an_already_canceled_setup_intent_and_its_status(
+    provider: StripeProvider, http: RecordingHTTP
+) -> None:
+    """Stripe refuses to cancel a canceled SetupIntent with setup_intent_unexpected_state, the
+    same code as for a succeeded one; its status tells the two apart."""
+    error = {
+        "error": {
+            "type": "invalid_request_error",
+            "code": "setup_intent_unexpected_state",
+            "message": "You cannot cancel this SetupIntent because it has a status of canceled.",
+        }
+    }
+    http.respond("POST", "/v1/setup_intents/seti_4/cancel", error, status=400)
+    with pytest.raises(ProviderError) as refused:
+        provider.cancel_setup_intent("seti_4")
+    assert refused.value.code == "setup_intent_unexpected_state"
+    http.respond("GET", "/v1/setup_intents/seti_4", {"id": "seti_4", "object": "setup_intent", "status": "canceled"})
+    assert provider.get_setup_intent_status("seti_4") == "canceled"
 
 
 def test_payment_method_customer(provider: StripeProvider, http: RecordingHTTP) -> None:

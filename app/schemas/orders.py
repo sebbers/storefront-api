@@ -9,6 +9,7 @@ from app.schemas.common import Address
 
 OrderStatusName = Literal["pending", "paid", "failed", "canceled", "partially_refunded", "refunded"]
 PaymentStatusName = Literal["requires_action", "processing", "succeeded", "failed", "canceled"]
+RefundStatusName = Literal["pending", "succeeded", "failed"]
 
 
 class CheckoutIn(BaseModel):
@@ -78,6 +79,16 @@ class PaymentOut(BaseModel):
     created_at: datetime
 
 
+class OrderRefundOut(BaseModel):
+    """A refund of one of the order's payments, as the customer sees it."""
+
+    amount_cents: int
+    currency: str
+    status: RefundStatusName
+    reason: str
+    created_at: datetime
+
+
 class OrderDetailOut(BaseModel):
     number: str
     kind: Literal["checkout", "renewal", "redemption", "invoice"]
@@ -92,4 +103,5 @@ class OrderDetailOut(BaseModel):
     paid_at: datetime | None
     items: list[OrderItemOut]
     payments: list[PaymentOut]
+    refunds: list[OrderRefundOut]  # oldest first, every status
     license_keys_pending: bool  # paid, but some key-delivering items are still waiting for keys

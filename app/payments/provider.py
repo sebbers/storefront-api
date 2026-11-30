@@ -210,11 +210,27 @@ class PaymentProvider(Protocol):
     ) -> RefundResult: ...
 
     def create_setup_intent(
-        self, *, customer_id: str, idempotency_key: str, metadata: dict[str, str] | None = None
-    ) -> SetupIntent: ...
+        self,
+        *,
+        customer_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str] | None = None,
+        payment_method_types: list[str] | None = None,
+    ) -> SetupIntent:
+        """`payment_method_types` restricts what the customer can enter (["card"] for the
+        account's add-a-card flow); None lets the provider offer its automatic methods."""
+        ...
 
     def cancel_setup_intent(self, setup_intent_id: str) -> None:
-        """Cancel a SetupIntent that will never be confirmed (an abandoned free-trial checkout)."""
+        """Cancel a SetupIntent that will never be confirmed (an abandoned free-trial checkout).
+        Like Stripe, ProviderError("setup_intent_unexpected_state") when it can't be canceled
+        because it is final: succeeded, or already canceled (get_setup_intent_status tells
+        which)."""
+        ...
+
+    def get_setup_intent_status(self, setup_intent_id: str) -> str:
+        """The SetupIntent's current status at the provider ("requires_payment_method",
+        "succeeded", "canceled", ...). ProviderError("resource_missing") if it doesn't know it."""
         ...
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails: ...

@@ -1,3 +1,4 @@
+from functools import cache
 from pathlib import Path
 
 from alembic.config import Config
@@ -12,11 +13,15 @@ from app.deps import DB
 from app.errors import install_error_handlers
 from app.log import configure_logging
 from app.middleware import csrf_middleware, request_id_middleware
+from app.schemas.health import ReadyOut
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@cache
 def migrations_head() -> str | None:
+    """The newest migration revision of this code. Parsed from migrations/ once per process:
+    the scripts can't change under a running release, and /readyz asks on every probe."""
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "migrations"))
     return ScriptDirectory.from_config(cfg).get_current_head()
@@ -49,19 +54,24 @@ def create_app() -> FastAPI:
         """The process is up. Says nothing about the database: that's /readyz."""
         return {"status": "ok"}
 
-    @app.get("/readyz", tags=["ops"])
-    def readyz(response: Response, session: DB) -> dict[str, str]:
-        """The database is reachable and migrations are at head. 503 otherwise, so a load
-        balancer stops sending traffic to an instance that can't serve it."""
+    @app.get("/readyz", tags=["ops"], response_model=ReadyOut)
+    def readyz(response: Response, session: DB) -> ReadyOut:
+        """The database is reachable and migrations are at this code's head (equality: a
+        database ahead of the code is not ready either). 503 otherwise, so a load balancer
+        stops sending traffic to an instance that can't serve it. One indexed read of
+        alembic_version per probe; the head itself is read from disk once per process. The
+        body says which revision the database is at and which one the code expects."""
+        expected = migrations_head()
         try:
             current = session.execute(text("SELECT version_num FROM alembic_version")).scalar()
         except Exception:
             response.status_code = 503
-            return {"status": "database_unavailable"}
-        if current != migrations_head():
+            return ReadyOut(status="database_unavailable", current=None, expected=expected)
+        current = str(current) if current is not None else None
+        if current != expected:
             response.status_code = 503
-            return {"status": "migrations_pending"}
-        return {"status": "ready"}
+            return ReadyOut(status="migrations_pending", current=current, expected=expected)
+        return ReadyOut(status="ready", current=current, expected=expected)
 
     from app.api import register_routers
     from app.plugins import load_handlers

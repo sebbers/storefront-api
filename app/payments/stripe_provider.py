@@ -37,25 +37,10 @@ _INTENT_STATUS: dict[str, IntentStatus] = {
 }
 
 
-def metadata_for_key(idempotency_key: str) -> dict[str, str]:
-    """Fallback metadata for a refund or SetupIntent whose caller passed none: our idempotency
-    keys name our row ("refund:<id>", "order:<id>:seti"), so the object's webhooks can still be
-    matched back to it even when they arrive before we stored the provider's id. Callers that
-    pass `metadata` (checkout's SetupIntents) get exactly what they passed, plus the key."""
-    meta = {"idempotency_key": idempotency_key}
-    match = _KEY_PATTERN.match(idempotency_key)
-    if match is not None:
-        meta[f"{match['kind']}_id"] = match["id"]
-    return meta
-
-
-_KEY_PATTERN = re.compile(r"^(?P<kind>refund|order):(?P<id>\d+)(?::[a-z]+)?$")
-
-
 def _metadata(metadata: dict[str, str] | None, idempotency_key: str) -> dict[str, str]:
-    if metadata is None:
-        return metadata_for_key(idempotency_key)
-    return {**metadata, "idempotency_key": idempotency_key}
+    """What the caller passed (our row ids: "refund_id", "order_id", "user_id"), plus the
+    idempotency key."""
+    return {**(metadata or {}), "idempotency_key": idempotency_key}
 
 
 def _str_or_none(value: Any) -> str | None:
@@ -268,17 +253,25 @@ class StripeProvider:
         return RefundResult(str(refund.id), mapped)
 
     def create_setup_intent(
-        self, *, customer_id: str, idempotency_key: str, metadata: dict[str, str] | None = None
+        self,
+        *,
+        customer_id: str,
+        idempotency_key: str,
+        metadata: dict[str, str] | None = None,
+        payment_method_types: list[str] | None = None,
     ) -> SetupIntent:
+        params: dict[str, Any] = {
+            "customer": customer_id,
+            "usage": "off_session",
+            "metadata": _metadata(metadata, idempotency_key),
+        }
+        if payment_method_types is not None:
+            params["payment_method_types"] = payment_method_types  # instead of automatic methods
+        else:
+            params["automatic_payment_methods"] = {"enabled": True}
         try:
             intent = self._client.v1.setup_intents.create(
-                params={
-                    "customer": customer_id,
-                    "usage": "off_session",
-                    "automatic_payment_methods": {"enabled": True},
-                    "metadata": _metadata(metadata, idempotency_key),
-                },
-                options={"idempotency_key": idempotency_key},
+                params=cast(Any, params), options={"idempotency_key": idempotency_key}
             )
         except stripe.StripeError as exc:
             raise _provider_error(exc) from exc
@@ -289,6 +282,13 @@ class StripeProvider:
             self._client.v1.setup_intents.cancel(setup_intent_id)
         except stripe.StripeError as exc:
             raise _provider_error(exc) from exc
+
+    def get_setup_intent_status(self, setup_intent_id: str) -> str:
+        try:
+            intent = self._client.v1.setup_intents.retrieve(setup_intent_id)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        return str(intent.status)
 
     def get_payment_method(self, payment_method_id: str) -> CardDetails:
         try:

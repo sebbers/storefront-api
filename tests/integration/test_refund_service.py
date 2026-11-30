@@ -99,6 +99,7 @@ def test_partial_refund(
     assert db.execute(text("SELECT count(*) FROM license_keys WHERE revoked_at IS NOT NULL")).scalar_one() == 0
     (_, call) = next(c for c in fake.calls if c[0] == "refund")
     assert call["idempotency_key"] == f"refund:{body['id']}" and call["amount_cents"] == 2000
+    assert call["metadata"] == {"refund_id": str(body["id"])}  # so an early webhook finds the row
     assert emitted == [
         (
             "refund.succeeded",

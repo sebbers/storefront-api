@@ -210,3 +210,23 @@ def test_find_attempt_intent_matches_the_attempt_and_its_order() -> None:
     assert found is not None and found.id == made.id
     assert find_attempt_intent(fake, charge_attempt_id=5, order_id=10) is None  # another database's order
     assert find_attempt_intent(fake, charge_attempt_id=6, order_id=9) is None
+
+
+@pytest.mark.parametrize("suffix", ["", "_u1", "_u42"])
+def test_test_cards_match_by_prefix_so_every_account_gets_the_demo_declines(suffix: str) -> None:
+    """Card ids are unique across accounts, so each account's demo card carries a suffix
+    ("pm_card_declined_u42"); it must still decline (or ask for 3DS) like the card it names."""
+    fake = FakeProvider()
+    common = {"amount_cents": 500, "currency": "usd", "customer_id": "c", "metadata": {}}
+    declined = fake.charge_off_session(payment_method_id=f"pm_card_declined{suffix}", idempotency_key="a", **common)
+    assert (declined.status, declined.failure_code) == ("failed", "card_declined")
+    action = fake.charge_off_session(
+        payment_method_id=f"pm_card_authentication_required{suffix}", idempotency_key="b", **common
+    )
+    assert (action.status, action.failure_code) == ("requires_action", "authentication_required")
+    assert fake.charge_off_session(payment_method_id=f"pm_card_visa{suffix}", idempotency_key="c", **common).status == (
+        "succeeded"
+    )
+    assert fake.get_payment_method(f"pm_card_declined{suffix}").last4 == "0002"
+    assert fake.get_payment_method(f"pm_card_authentication_required{suffix}").last4 == "3155"
+    assert fake.get_payment_method("pm_card_declinedx").last4 == "4242"  # not a copy of the test card

@@ -298,9 +298,13 @@ def contact(session: Session, user_id: int) -> Contact:
     return Contact(row.email, row.name, row.stripe_customer_id)
 
 
-def abandoned_setup_orders(session: Session, *, before: datetime, limit: int) -> list[int]:
+def abandoned_setup_orders(
+    session: Session, *, before: datetime, limit: int, after_id: int = 0, skip_review_reason: str | None = None
+) -> list[int]:
     """Pending $0 checkout orders (free trials waiting for their SetupIntent) created before
-    `before`, with no payment: the card was never collected."""
+    `before`, with no payment: the card was never collected. Keyset-paged by id (`after_id`:
+    the last id of the previous page), so rows a run has to skip don't hide the ones after.
+    Orders already flagged order.needs_review with reason `skip_review_reason` are left out."""
     rows = session.execute(
         text(
             """
@@ -308,13 +312,32 @@ def abandoned_setup_orders(session: Session, *, before: datetime, limit: int) ->
              WHERE o.status = 'pending' AND o.kind = 'checkout' AND o.total_cents = 0
                AND o.created_at < :before
                AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id)
-             ORDER BY o.created_at, o.id
+               AND NOT EXISTS (
+                   SELECT 1 FROM audit_log a
+                    WHERE a.entity_type = 'order' AND a.entity_id = o.id
+                      AND a.action = 'order.needs_review' AND a.after->>'reason' = :skip_reason
+               )
+               AND o.id > :after_id
+             ORDER BY o.id
              LIMIT :limit
             """
         ),
-        {"before": before, "limit": limit},
+        {"before": before, "limit": limit, "after_id": after_id, "skip_reason": skip_review_reason},
     ).scalars()
     return [int(r) for r in rows]
+
+
+def flagged_for_review(session: Session, order_id: int, *, reason: str) -> bool:
+    """Whether the order already has an order.needs_review audit row with this reason."""
+    return bool(
+        session.execute(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM audit_log WHERE entity_type = 'order' AND entity_id = :id"
+                " AND action = 'order.needs_review' AND after->>'reason' = :reason)"
+            ),
+            {"id": order_id, "reason": reason},
+        ).scalar_one()
+    )
 
 
 def set_setup_intent(session: Session, order_id: int, setup_intent_id: str) -> None:
@@ -415,16 +438,27 @@ class DueInvoice:
     next_retry_at: datetime
 
 
-def invoices_due_for_retry(session: Session, *, now: datetime, limit: int) -> list[DueInvoice]:
-    """Open invoices whose next automatic retry is due (index invoices_retry_idx)."""
+def invoices_due_for_retry(
+    session: Session, *, now: datetime, limit: int, skip_review_reason: str | None = None
+) -> list[DueInvoice]:
+    """Open invoices whose next automatic retry is due (index invoices_retry_idx). A retry
+    already flagged invoice.needs_review with reason `skip_review_reason` (for this same
+    retry_count and next_retry_at) is left out, so it doesn't take a batch slot for good."""
     rows = session.execute(
         text(
             """
-            SELECT id, retry_count, next_retry_at FROM invoices
-             WHERE status = 'open' AND next_retry_at <= :now
-             ORDER BY next_retry_at, id LIMIT :limit
+            SELECT i.id, i.retry_count, i.next_retry_at FROM invoices i
+             WHERE i.status = 'open' AND i.next_retry_at <= :now
+               AND NOT EXISTS (
+                   SELECT 1 FROM audit_log a
+                    WHERE a.entity_type = 'invoice' AND a.entity_id = i.id
+                      AND a.action = 'invoice.needs_review' AND a.after->>'reason' = :skip_reason
+                      AND (a.after->>'retry_count')::int = i.retry_count
+                      AND (a.after->>'next_retry_at')::timestamptz = i.next_retry_at
+               )
+             ORDER BY i.next_retry_at, i.id LIMIT :limit
             """
         ),
-        {"now": now, "limit": limit},
+        {"now": now, "limit": limit, "skip_reason": skip_review_reason},
     ).all()
     return [DueInvoice(int(r.id), int(r.retry_count), r.next_retry_at.astimezone(UTC)) for r in rows]

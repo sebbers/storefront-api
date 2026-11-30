@@ -251,6 +251,7 @@ def _call_provider(
             payment_id=payment.provider_payment_id,
             amount_cents=refund.amount_cents,
             idempotency_key=provider_refund_key(refund.id),
+            metadata={"refund_id": str(refund.id)},  # its webhooks can beat our transaction 2
         )
     except ProviderError as exc:
         log.warning("refund.provider_error", refund_id=refund.id, code=exc.code)

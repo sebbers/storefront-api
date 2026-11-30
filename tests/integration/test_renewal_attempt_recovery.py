@@ -207,3 +207,61 @@ def test_a_real_off_session_failure_webhook_still_fails_the_payment(db: Session,
     deliver(db, "payment_intent.payment_failed", obj, FEB_28 + timedelta(minutes=5))
     assert payments(db, order.id)[0].status == "failed"
     assert payments_repo.pending_actions(db, [order.id]) == {}
+
+
+def test_a_late_authentication_required_failure_never_reopens_a_failed_order(
+    db: Session, fake: StrictFakeProvider
+) -> None:
+    """A payment_failed event remapped to requires_action (authentication_required) is still a
+    failure report: arriving after the payment and its order failed, it must not move either
+    back (failed -> requires_action, failed -> pending)."""
+    _user, sid, _card = subscription_on(db, "pm_card_authentication_required")
+    renewals.renew_subscription(db, fake, sid, now=FEB_28)
+    (order,) = renewal_orders(db, sid)
+    (payment,) = payments(db, order.id)
+    failed = {
+        "id": payment.provider_payment_id,
+        "amount": 1000,
+        "currency": "usd",
+        "last_payment_error": {"code": "payment_intent_authentication_failure", "message": "3DS failed"},
+    }
+    deliver(db, "payment_intent.payment_failed", failed, FEB_28 + timedelta(minutes=5))
+    assert payments(db, order.id)[0].status == "failed"
+    assert renewal_orders(db, sid)[0].status == "failed"
+
+    remapped = {
+        **failed,
+        "status": "requires_payment_method",
+        "client_secret": payment.client_secret,
+        "last_payment_error": {"code": "authentication_required", "message": "Authentication required"},
+    }
+    deliver(db, "payment_intent.payment_failed", remapped, FEB_28 + timedelta(minutes=10))
+    assert payments(db, order.id)[0].status == "failed"
+    assert renewal_orders(db, sid)[0].status == "failed"
+    assert payments_repo.pending_actions(db, [order.id]) == {}
+
+
+def test_a_remapped_authentication_required_failure_never_reopens_an_order_that_gave_up(
+    db: Session, fake: StrictFakeProvider
+) -> None:
+    """The payment still waits for 3D Secure but its order already failed (the retries gave
+    up): the remapped failure leaves the payment's action in place and the order failed."""
+    _user, sid, _card = subscription_on(db, "pm_card_authentication_required")
+    renewals.renew_subscription(db, fake, sid, now=FEB_28)
+    (order,) = renewal_orders(db, sid)
+    (payment,) = payments(db, order.id)
+    assert payment.status == "requires_action"
+    db.execute(text("UPDATE orders SET status = 'failed' WHERE id = :id"), {"id": order.id})
+    remapped = {
+        "id": payment.provider_payment_id,
+        "object": "payment_intent",
+        "status": "requires_payment_method",
+        "amount": 1000,
+        "currency": "usd",
+        "client_secret": payment.client_secret,
+        "last_payment_error": {"code": "authentication_required", "message": "Authentication required"},
+        "metadata": fake.get_payment_intent(payment.provider_payment_id).metadata,
+    }
+    deliver(db, "payment_intent.payment_failed", remapped, FEB_28 + timedelta(minutes=5))
+    assert payments(db, order.id)[0].status == "requires_action"
+    assert renewal_orders(db, sid)[0].status == "failed"

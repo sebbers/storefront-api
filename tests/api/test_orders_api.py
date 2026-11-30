@@ -1,6 +1,7 @@
 """Account orders: keyset list, detail with keys and downloads only once paid."""
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -144,3 +145,34 @@ def test_openapi_has_operation_ids_and_tags(shop: TestClient) -> None:
     create = ops[("POST", "/api/v1/checkout")]
     assert create["responses"]["201"]["content"]["application/json"]["schema"]["$ref"].endswith("/CheckoutOut")
     assert any(p["name"] == "Idempotency-Key" for p in create["parameters"])
+
+
+def test_detail_lists_the_orders_refunds(shop: TestClient, db: Session, fake: FakeProvider) -> None:
+    login(shop, db, make_user(db))
+    _, price = make_product(db, name="Editor Pro", amount_cents=4900)
+    number = place(shop, price)
+    assert shop.get(f"/api/v1/account/orders/{number}").json()["refunds"] == []
+    send_webhook(shop, fake, "payment_intent.succeeded", intent_object(db, number))
+    run_jobs(db, kinds={"process_webhook"})
+    payment_id = db.execute(
+        text("SELECT p.id FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.number = :n"), {"n": number}
+    ).scalar_one()
+    for amount, status, reason, at in [
+        (1000, "succeeded", "requested_by_customer", "2026-11-02T10:00:00+00:00"),
+        (500, "pending", "", "2026-11-03T10:00:00+00:00"),
+    ]:
+        db.execute(
+            text(
+                "INSERT INTO refunds (payment_id, amount_cents, status, reason, created_at)"
+                " VALUES (:p, :a, :s, :r, :at)"
+            ),
+            {"p": payment_id, "a": amount, "s": status, "r": reason, "at": at},
+        )
+    db.commit()
+
+    refunds = shop.get(f"/api/v1/account/orders/{number}").json()["refunds"]
+    assert [(r["amount_cents"], r["currency"], r["status"], r["reason"]) for r in refunds] == [
+        (1000, "USD", "succeeded", "requested_by_customer"),
+        (500, "USD", "pending", ""),
+    ]
+    assert datetime.fromisoformat(refunds[0]["created_at"]) == datetime(2026, 11, 2, 10, tzinfo=UTC)

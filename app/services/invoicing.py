@@ -64,7 +64,7 @@ from app.domain.tiers import Period, period_containing
 from app.emails import enqueue_email
 from app.errors import AppError, Conflict, NotFound
 from app.events import emit
-from app.jobs.queue import enqueue
+from app.jobs.queue import enqueue, status_by_dedupe_key
 from app.payments.provider import (
     ChargeResult,
     IntentLookup,
@@ -956,23 +956,72 @@ def retry_dedupe_key(invoice_id: int, retry_count: int, next_retry_at: datetime)
     return f"invoice_retry:{invoice_id}:{retry_count}:{next_retry_at.isoformat()}"
 
 
+DEAD_JOB_STATUSES = frozenset({"dead", "failed"})
+
+
+MAX_RETRY_RERUNS = 3
+RERUNS_EXHAUSTED_REASON = "retry_reruns_exhausted"
+
+
 def schedule_retries(session: Session, *, now: datetime) -> int:
     """The invoice_retry_scheduler periodic job: enqueue each due automatic retry once,
-    however often it fires (`retry_dedupe_key`). Commits."""
+    however often it fires (`retry_dedupe_key`). Commits.
+
+    A retry whose job went dead (provider errors past its attempt budget) didn't move the
+    schedule, and its dedupe key is taken for good, so it would never run again. When the
+    retry's newest job is dead the scheduler enqueues a fresh run of it
+    ("<key>:rerun:<n>"): the schedule only waits while a job for it is queued, running, or
+    has succeeded.
+
+    At most MAX_RETRY_RERUNS reruns: a retry that keeps dying is more likely a bug than an
+    outage, so once the last rerun is dead too the retry is flagged invoice.needs_review
+    (reason retry_reruns_exhausted, logged at error) and the scheduler leaves it for a
+    person (who can retry the dead job from the admin jobs page)."""
     enqueued = 0
-    for due in orders_repo.invoices_due_for_retry(session, now=now, limit=RETRY_BATCH):
-        if enqueue(
-            session,
-            INVOICE_RETRY_JOB,
-            {"invoice_id": due.invoice_id, "retry_count": due.retry_count},
-            dedupe_key=retry_dedupe_key(due.invoice_id, due.retry_count, due.next_retry_at),
-            run_at=now,
-        ):
-            enqueued += 1
+    due_retries = orders_repo.invoices_due_for_retry(
+        session, now=now, limit=RETRY_BATCH, skip_review_reason=RERUNS_EXHAUSTED_REASON
+    )
+    for due in due_retries:
+        base = retry_dedupe_key(due.invoice_id, due.retry_count, due.next_retry_at)
+        payload = {"invoice_id": due.invoice_id, "retry_count": due.retry_count}
+        for run in range(MAX_RETRY_RERUNS + 1):
+            key = base if run == 0 else f"{base}:rerun:{run}"
+            if enqueue(session, INVOICE_RETRY_JOB, payload, dedupe_key=key, run_at=now):
+                enqueued += 1
+                if run:
+                    log.warning("invoice_retry_scheduler.rerun_dead", invoice_id=due.invoice_id, run=run)
+                break
+            if status_by_dedupe_key(session, key) not in DEAD_JOB_STATUSES:
+                break  # a live (or finished) job owns this retry
+        else:
+            _flag_reruns_exhausted(session, due, last_key=key)
     session.commit()
     if enqueued:
         log.info("invoice_retry_scheduler.enqueued", retries=enqueued)
     return enqueued
+
+
+def _flag_reruns_exhausted(session: Session, due: orders_repo.DueInvoice, *, last_key: str) -> None:
+    audit.record(
+        session,
+        action="invoice.needs_review",
+        entity_type="invoice",
+        entity_id=due.invoice_id,
+        after={
+            "reason": RERUNS_EXHAUSTED_REASON,
+            "retry_count": due.retry_count,
+            "next_retry_at": due.next_retry_at.isoformat(),
+            "reruns": MAX_RETRY_RERUNS,
+            "last_dedupe_key": last_key,
+        },
+    )
+    log.error(
+        "invoice.needs_review",
+        invoice_id=due.invoice_id,
+        reason=RERUNS_EXHAUSTED_REASON,
+        retry_count=due.retry_count,
+        last_dedupe_key=last_key,
+    )
 
 
 def schedule_previous_month(session: Session, *, now: datetime) -> int | None:

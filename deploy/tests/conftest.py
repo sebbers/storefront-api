@@ -2,7 +2,7 @@
 
 They live here, not in tests/, because the deploy track owns deploy/**. pyproject's testpaths is
 ["tests"], so a plain `uv run pytest` doesn't collect them: run `uv run pytest deploy/tests`
-(the deploy workflow does, and docs/deploy.md asks for it to join CI). No database needed.
+(ci.yml and the deploy workflow both do). No database needed.
 """
 
 import sys

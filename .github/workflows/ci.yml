@@ -39,6 +39,10 @@ jobs:
           uv run alembic upgrade head
       - name: Tests
         run: uv run pytest
+      # The deploy tooling's tests (deploy/*.sh, deploy/serve.py, scripts/healthcheck.py,
+      # fly.toml invariants): outside pyproject's testpaths, so the plain run above skips them.
+      - name: Deploy tooling tests
+        run: if [ -d deploy/tests ]; then uv run pytest deploy/tests -q; fi
 
   contract:
     # The API's live schema must match the published contract on storefront-contracts main.

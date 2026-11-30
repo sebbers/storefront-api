@@ -115,6 +115,30 @@ def test_the_scheduler_enqueues_each_retry_once_and_the_job_charges(
     assert (row.status, row.next_retry_at) == ("paid", None)
 
 
+def test_a_retry_whose_job_went_dead_is_enqueued_again_and_recovers(
+    db: Session, fake: FakeProvider, user: int, meter: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provider was down for the retry job's whole attempt budget, so the job went dead
+    without moving the schedule. Its dedupe key is taken for good; the scheduler enqueues a
+    fresh run of the same retry instead of losing it, and only one while that run is live."""
+    add_card(db, user, "pm_card_declined")
+    billed(db, fake, user, meter)
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + DAY) == 1
+    db.execute(text("UPDATE jobs SET status = 'dead', attempts = max_attempts WHERE kind = 'invoice_retry'"))
+    db.commit()
+
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + DAY + timedelta(hours=1)) == 1
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + DAY + timedelta(hours=1)) == 0  # the rerun is live
+    assert sorted(j.status for j in jobs_of(db, "invoice_retry")) == ["dead", "queued"]
+
+    db.execute(text("UPDATE payment_methods SET is_default = false WHERE user_id = :u"), {"u": user})
+    add_card(db, user, "pm_card_visa")
+    monkeypatch.setattr("app.handlers.usage.get_provider", lambda: fake)
+    assert run_jobs(db, kinds={"invoice_retry"}, clock=FrozenClock(AFTER_OCT + DAY + timedelta(hours=1))) == 1
+    assert invoices_of(db, user)[0].status == "paid"
+    assert invoicing.schedule_retries(db, now=AFTER_OCT + 2 * DAY) == 0
+
+
 def test_a_stale_retry_job_charges_nothing(db: Session, fake: FakeProvider, user: int, meter: int) -> None:
     add_card(db, user, "pm_card_declined")
     invoice = billed(db, fake, user, meter)
@@ -209,3 +233,69 @@ def test_an_uncollectible_invoice_paid_later_is_paid(db: Session, fake: FakeProv
     )
     assert result.outcome == "charged"
     assert invoices_of(db, user)[0].status == "paid"
+
+
+def kill_retry_jobs(db: Session) -> None:
+    db.execute(text("UPDATE jobs SET status = 'dead', attempts = max_attempts WHERE kind = 'invoice_retry'"))
+    db.commit()
+
+
+def rerun_flags(db: Session, invoice_id: int) -> list[Any]:
+    return list(
+        db.execute(
+            text(
+                "SELECT after FROM audit_log WHERE action = 'invoice.needs_review'"
+                " AND entity_type = 'invoice' AND entity_id = :i"
+            ),
+            {"i": invoice_id},
+        ).scalars()
+    )
+
+
+def test_a_retry_that_keeps_dying_is_rerun_a_bounded_number_of_times_then_flagged(
+    db: Session, fake: FakeProvider, user: int, meter: int
+) -> None:
+    """A handler bug (not an outage) kills every run: after MAX_RETRY_RERUNS reruns the retry
+    is flagged for review once and the scheduler stops enqueueing it."""
+    add_card(db, user, "pm_card_declined")
+    invoice = billed(db, fake, user, meter)
+    now = AFTER_OCT + DAY
+    assert invoicing.schedule_retries(db, now=now) == 1
+    for _ in range(invoicing.MAX_RETRY_RERUNS):
+        kill_retry_jobs(db)
+        now += timedelta(hours=1)
+        assert invoicing.schedule_retries(db, now=now) == 1
+    kill_retry_jobs(db)
+    for _ in range(5):
+        now += timedelta(hours=1)
+        assert invoicing.schedule_retries(db, now=now) == 0
+    assert len(jobs_of(db, "invoice_retry")) == invoicing.MAX_RETRY_RERUNS + 1
+    (flag,) = rerun_flags(db, invoice.id)
+    assert flag["reason"] == "retry_reruns_exhausted"
+    assert flag["retry_count"] == 0
+    assert flag["last_dedupe_key"].endswith(f":rerun:{invoicing.MAX_RETRY_RERUNS}")
+
+
+def test_a_flagged_retry_does_not_take_the_batch_from_other_due_retries(
+    db: Session, fake: FakeProvider, user: int, meter: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add_card(db, user, "pm_card_declined")
+    stuck = billed(db, fake, user, meter)
+    now = AFTER_OCT + DAY
+    invoicing.schedule_retries(db, now=now)
+    for _ in range(invoicing.MAX_RETRY_RERUNS + 1):
+        kill_retry_jobs(db)
+        now += timedelta(hours=1)
+        invoicing.schedule_retries(db, now=now)
+    assert len(rerun_flags(db, stuck.id)) == 1
+
+    other = make_user(db, email="second@example.com", name="Sam Second")
+    add_card(db, other, "pm_card_declined_second")  # card ids are unique; the fake matches by prefix
+    add_event(db, other, meter, 5000, datetime(2026, 10, 12, tzinfo=UTC))
+    invoicing.run(db, fake, period=OCT, now=AFTER_OCT)
+    (second,) = invoices_of(db, other)
+    assert (second.next_retry_at, second.id) > (stuck.next_retry_at, stuck.id)  # the stuck retry sorts first
+    monkeypatch.setattr(invoicing, "RETRY_BATCH", 1)
+    assert invoicing.schedule_retries(db, now=now + 2 * DAY) == 1
+    (job,) = [j for j in jobs_of(db, "invoice_retry") if j.payload["invoice_id"] == second.id]
+    assert job.status == "queued"

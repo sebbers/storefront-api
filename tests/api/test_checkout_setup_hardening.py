@@ -3,7 +3,7 @@ remembered on the order; an abandoned one is canceled at the provider when its o
 and a trial never starts on a card that can't be charged later (payment_method.not_reusable)."""
 
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -238,3 +238,104 @@ def test_a_removed_card_of_the_same_customer_is_brought_back_for_the_trial(
         text("SELECT detached_at, is_default, last4 FROM payment_methods WHERE user_id = :u"), {"u": buyer}
     ).one()
     assert (card.detached_at, card.is_default, card.last4.strip()) == (None, True, "4242")
+
+
+def stale_trial_order(db: Session, user_id: int, setup_intent_id: str | None) -> int:
+    order_id: int = db.execute(
+        text(
+            "INSERT INTO orders (user_id, kind, subtotal_cents, total_cents, created_at, setup_intent_id)"
+            " VALUES (:u, 'checkout', 0, 0, now() - interval '2 days', :sid) RETURNING id"
+        ),
+        {"u": user_id, "sid": setup_intent_id},
+    ).scalar_one()
+    return order_id
+
+
+def order_status(db: Session, order_id: int) -> str:
+    return str(db.execute(text("SELECT status FROM orders WHERE id = :id"), {"id": order_id}).scalar_one())
+
+
+def test_a_setup_intent_already_canceled_at_the_provider_still_expires_the_order(
+    db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    """Stripe answers setup_intent_unexpected_state for an already-canceled SetupIntent too (an
+    earlier run canceled it, then died before the order): that is done, not "confirmed"."""
+    setup = fake.create_setup_intent(customer_id="cus_x", idempotency_key="old")
+    fake.cancel_setup_intent(setup.id)
+    with pytest.raises(ProviderError) as refused:
+        fake.cancel_setup_intent(setup.id)
+    assert refused.value.code == "setup_intent_unexpected_state"
+    order_id = stale_trial_order(db, buyer, setup.id)
+    assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 1
+    assert order_status(db, order_id) == "canceled"
+
+
+def test_orders_left_pending_do_not_starve_newer_abandoned_ones(
+    db: Session, buyer: int, fake: FakeProvider, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full batch of confirmed-but-unpaid orders (webhook still on its way) must not keep the
+    expiry from ever reaching the abandoned orders behind them."""
+    monkeypatch.setattr(checkout_service, "EXPIRE_BATCH", 3)
+    confirmed = []
+    for i in range(7):
+        setup = fake.create_setup_intent(customer_id="cus_x", idempotency_key=f"done-{i}")
+        fake.set_setup_intent_status(setup.id, "succeeded")
+        confirmed.append(stale_trial_order(db, buyer, setup.id))
+    abandoned = fake.create_setup_intent(customer_id="cus_x", idempotency_key="abandoned")
+    newest = stale_trial_order(db, buyer, abandoned.id)
+    assert checkout_service.expire_abandoned_setups(db, now=datetime.now(UTC), provider=fake) == 1
+    assert order_status(db, newest) == "canceled"
+    assert all(order_status(db, o) == "pending" for o in confirmed)
+
+
+def review_flags(db: Session, order_id: int) -> list[Any]:
+    return list(
+        db.execute(
+            text(
+                "SELECT after FROM audit_log WHERE action = 'order.needs_review'"
+                " AND entity_type = 'order' AND entity_id = :id"
+            ),
+            {"id": order_id},
+        ).scalars()
+    )
+
+
+def test_a_confirmed_setup_whose_webhook_never_came_is_flagged_once_and_then_left_alone(
+    db: Session, buyer: int, fake: FakeProvider
+) -> None:
+    """The SetupIntent succeeded but its webhook never arrived: past Stripe's retry window the
+    order is flagged for review, and later runs stop spending provider calls on it."""
+    setup = fake.create_setup_intent(customer_id="cus_x", idempotency_key="lost-webhook")
+    fake.set_setup_intent_status(setup.id, "succeeded")
+    order_id = stale_trial_order(db, buyer, setup.id)
+    now = datetime.now(UTC)
+
+    assert checkout_service.expire_abandoned_setups(db, now=now, provider=fake) == 0
+    assert review_flags(db, order_id) == []  # 2 days old: its webhook may still be retried
+
+    later = now + timedelta(days=3)
+    assert checkout_service.expire_abandoned_setups(db, now=later, provider=fake) == 0
+    flags = review_flags(db, order_id)
+    assert len(flags) == 1
+    assert flags[0]["reason"] == "setup_succeeded_without_webhook"
+    assert flags[0]["setup_intent_id"] == setup.id
+    assert order_status(db, order_id) == "pending"
+
+    calls_before = len(fake.calls)
+    for _ in range(3):
+        assert checkout_service.expire_abandoned_setups(db, now=later + timedelta(hours=1), provider=fake) == 0
+    assert fake.calls[calls_before:] == []
+    assert len(review_flags(db, order_id)) == 1
+
+
+def test_a_flagged_order_does_not_hide_newer_abandoned_ones(db: Session, buyer: int, fake: FakeProvider) -> None:
+    setup = fake.create_setup_intent(customer_id="cus_x", idempotency_key="lost-webhook-2")
+    fake.set_setup_intent_status(setup.id, "succeeded")
+    flagged = stale_trial_order(db, buyer, setup.id)
+    later = datetime.now(UTC) + timedelta(days=3)
+    checkout_service.expire_abandoned_setups(db, now=later, provider=fake)
+    abandoned = fake.create_setup_intent(customer_id="cus_x", idempotency_key="abandoned-2")
+    newest = stale_trial_order(db, buyer, abandoned.id)
+    assert checkout_service.expire_abandoned_setups(db, now=later, provider=fake) == 1
+    assert order_status(db, newest) == "canceled"
+    assert order_status(db, flagged) == "pending"

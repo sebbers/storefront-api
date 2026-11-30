@@ -48,9 +48,16 @@ def ensure_customer(session: Session, provider: PaymentProvider, user_id: int) -
 
 
 def create_setup_intent(session: Session, provider: PaymentProvider, user_id: int, *, request_key: str) -> SetupIntent:
+    """The SetupIntent of the add-a-card flow. Cards only: saved payment methods are cards
+    (`add` stores a card's brand and last4, and renewals charge it off-session)."""
     customer_id = ensure_customer(session, provider, user_id)
     try:
-        return provider.create_setup_intent(customer_id=customer_id, idempotency_key=f"setup:{user_id}:{request_key}")
+        return provider.create_setup_intent(
+            customer_id=customer_id,
+            idempotency_key=f"setup:{user_id}:{request_key}",
+            metadata={"user_id": str(user_id)},
+            payment_method_types=["card"],
+        )
     except ProviderError as exc:
         raise _provider_error(exc) from exc
 
