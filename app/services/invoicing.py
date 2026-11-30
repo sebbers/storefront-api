@@ -72,6 +72,7 @@ from app.payments.provider import (
     ProviderError,
     charge_attempt_key,
     charge_metadata,
+    lookup_intent_status,
 )
 from app.repositories import orders as orders_repo
 from app.repositories import payments as payments_repo
@@ -485,13 +486,8 @@ def _verify_open_intents(
     paid on top of the new charge). No transaction is open while calling out."""
     statuses: list[tuple[payments_repo.Payment, IntentStatus]] = []
     for payment in open_payments:
-        status = provider.get_payment_intent(payment.provider_payment_id).status
-        if status == "requires_action":
-            try:
-                status = provider.cancel_payment_intent(payment.provider_payment_id).status
-            except ProviderError:
-                status = provider.get_payment_intent(payment.provider_payment_id).status
-            log.info("invoice.canceled_abandoned_intent", invoice_id=invoice.id, payment_id=payment.id, status=status)
+        status = lookup_intent_status(provider, payment.provider_payment_id)
+        log.info("invoice.open_intent_looked_up", invoice_id=invoice.id, payment_id=payment.id, status=status)
         statuses.append((payment, status))
     for payment, status in statuses:
         if status == "succeeded":

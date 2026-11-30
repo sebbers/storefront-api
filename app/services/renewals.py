@@ -65,9 +65,9 @@ from app.payments.provider import (
     ChargeResult,
     IntentStatus,
     PaymentProvider,
-    ProviderError,
     charge_attempt_key,
     charge_metadata,
+    lookup_intent_status,
 )
 from app.repositories import orders as orders_repo
 from app.repositories import payment_methods as pm_repo
@@ -323,14 +323,8 @@ def _verify_open_intents(
     session.commit()
     results: list[tuple[payments_repo.Payment, IntentStatus]] = []
     for payment in plan.payments:
-        intent = provider.get_payment_intent(payment.provider_payment_id)
-        status = intent.status
-        if status == "requires_action":
-            try:
-                status = provider.cancel_payment_intent(payment.provider_payment_id).status
-            except ProviderError:
-                status = provider.get_payment_intent(payment.provider_payment_id).status  # it moved meanwhile
-            log.info("renewal.canceled_abandoned_intent", order_id=plan.order_id, payment_id=payment.id, status=status)
+        status = lookup_intent_status(provider, payment.provider_payment_id)
+        log.info("renewal.open_intent_looked_up", order_id=plan.order_id, payment_id=payment.id, status=status)
         results.append((payment, status))
 
     for payment, status in results:

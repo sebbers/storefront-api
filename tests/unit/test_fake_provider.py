@@ -114,3 +114,29 @@ def test_setup_intent_cancel_and_payment_method_customer() -> None:
     assert fake.get_payment_method("pm_card_visa").customer_id == "c"  # the newest SetupIntent's
     fake.payment_method_customers["pm_card_visa"] = "cus_other"
     assert fake.get_payment_method("pm_card_visa").customer_id == "cus_other"
+
+
+def test_lookup_intent_status_cancels_abandoned_and_treats_missing_as_canceled() -> None:
+    from app.payments.provider import lookup_intent_status
+
+    fake = FakeProvider()
+    action = fake.charge_off_session(
+        amount_cents=900,
+        currency="USD",
+        customer_id="c",
+        payment_method_id="pm_card_authentication_required",
+        idempotency_key="x",
+        metadata={},
+    )
+    assert lookup_intent_status(fake, action.id) == "canceled"
+    assert fake.get_payment_intent(action.id).status == "canceled"
+    assert lookup_intent_status(fake, "pi_gone") == "canceled"
+    paid = fake.charge_off_session(
+        amount_cents=900,
+        currency="USD",
+        customer_id="c",
+        payment_method_id="pm_card_visa",
+        idempotency_key="y",
+        metadata={},
+    )
+    assert lookup_intent_status(fake, paid.id) == "succeeded"

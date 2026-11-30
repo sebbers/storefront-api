@@ -308,3 +308,18 @@ def test_processing_charge_that_failed_at_the_provider_is_settled_by_lookup(db: 
     )
     assert payments(db, order.id)[0].status == "failed"
     assert fake.count("charge") == 1
+
+
+def test_an_intent_the_provider_no_longer_knows_counts_as_canceled(db: Session) -> None:
+    """The in-memory FakeProvider forgets its intents when the dev server restarts: an open
+    3DS payment it can't find never collected, so the retry goes ahead instead of failing
+    forever on resource_missing."""
+    _user, sid, _card = subscription_on(db, "pm_card_authentication_required")
+    renewals.renew_subscription(db, strict_provider(), sid, now=FEB_28)
+    restarted = strict_provider()
+    assert renewals.renew_subscription(db, restarted, sid, now=FEB_28 + timedelta(days=1), retry_count=0) == (
+        "requires_action"
+    )
+    (order,) = renewal_orders(db, sid)
+    assert [p.status for p in payments(db, order.id)] == ["canceled", "requires_action"]
+    assert restarted.count("charge") == 1

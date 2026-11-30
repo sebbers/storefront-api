@@ -93,6 +93,26 @@ class WebhookEvent:
     raw: dict[str, Any] = field(default_factory=dict)
 
 
+def lookup_intent_status(provider: "PaymentProvider", payment_intent_id: str) -> IntentStatus:
+    """Where an earlier attempt's intent stands, canceling it first if it still waits for the
+    customer (an abandoned 3D Secure step), so it can't be paid on top of a new attempt. An
+    intent the provider doesn't know (resource_missing: e.g. the in-memory FakeProvider after
+    a dev restart) never collected anything and counts as canceled. Other provider errors
+    propagate: the caller's job retries."""
+    try:
+        status = provider.get_payment_intent(payment_intent_id).status
+    except ProviderError as exc:
+        if exc.code == "resource_missing":
+            return "canceled"
+        raise
+    if status != "requires_action":
+        return status
+    try:
+        return provider.cancel_payment_intent(payment_intent_id).status
+    except ProviderError:
+        return provider.get_payment_intent(payment_intent_id).status  # it moved meanwhile
+
+
 class PaymentProvider(Protocol):
     name: str
 
