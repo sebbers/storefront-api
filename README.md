@@ -13,7 +13,7 @@ The backend for Storefront: a store for digital products and subscriptions, buil
 
 ## How it's built
 
-Built in one day (November 29, 2026) by about 100 coding agents, using the method in [agent-workflow](https://github.com/sebbers/agent-workflow). I set the scope and made the product and infrastructure decisions; an orchestrating agent planned the work and ran the others:
+Built with coding agents working in parallel tracks, using the method in [agent-workflow](https://github.com/sebbers/agent-workflow). I set the scope and made the product and infrastructure decisions; an orchestrating agent planned the work and ran the others:
 
 - **Foundation first:** the orchestrator wrote the complete schema and the shared core (job queue, auth core, payment-provider interface, events, audit, extension points) before any agent started, so parallel work never fought over migrations or shared files.
 - **Parallel tracks:** three stages of 4 to 9 tracks each, every track in its own git worktree with fenced file ownership ([ownership.toml](ownership.toml), checked by `agentflow`).
