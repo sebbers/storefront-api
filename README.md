@@ -11,6 +11,10 @@ The backend for Storefront: a store for digital products and subscriptions, buil
 - **What it does:** [docs/SPEC.md](docs/SPEC.md): data model, state machines, API, the checkout flow, and the correctness guarantees with the tests that prove them.
 - **How it's being built:** [docs/ROADMAP.md](docs/ROADMAP.md): ten shippable phases.
 
+## Why this exists
+
+Built from scratch, based on problems I've solved at work. At Digital Anarchy I architected and built the store, billing and licensing platform behind all of the company's online sales: Stripe, PayPal and Braintree payments, 1,200+ automatic subscription renewals, refunds, license keys, discounts and California sales tax. That platform runs on Node.js, Express and MongoDB, and after running it in production, this repo was a chance to build the same kind of system again on Python, FastAPI and PostgreSQL, with the database enforcing every money rule it can.
+
 ## How it's built
 
 Built with coding agents working in parallel tracks, using the method in [agent-workflow](https://github.com/sebbers/agent-workflow). I set the scope and made the product and infrastructure decisions; an orchestrating agent planned the work and ran the others:
